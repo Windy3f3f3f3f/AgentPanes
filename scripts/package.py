@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""Build a reproducible, source-only archive. No Git or network operations."""
+"""Build a reproducible archive with reviewed screenshots. No Git or network operations."""
 import argparse
+import hashlib
 from pathlib import Path
 import re
 import stat
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# These are the only reviewed screenshots. Reject replacements, including metadata changes.
+SCREENSHOTS = {
+    "docs/images/workspace.png": "0b263f02d20cb9a33384051136fda798554f18146176e05ef517e740ff6ae696",
+    "docs/images/scrollback.png": "d567d162206e972cb20f573c83ff2df9ec283be46d2003507bdef68d97a7e654",
+    "docs/images/clipboard.png": "93d10fbdaaa7da98de26d7a25ef4384f851a890e2a0f39fbcf4025b54cd4079d",
+}
 FILES = (
+    *SCREENSHOTS,
     ".gitignore", "README.md", "SKILL.md",
     "references/usage.md", "references/troubleshooting.md",
     "scripts/manage.py", "scripts/setup.py", "scripts/package.py",
@@ -42,6 +50,11 @@ def collect(root, deny=()):
         if name not in FILES or not path.is_file() or path.stat().st_size > 1024 * 1024:
             raise ValueError("unexpected file in source tree")
         data = path.read_bytes()
+        if name in SCREENSHOTS:
+            if hashlib.sha256(data).hexdigest() != SCREENSHOTS[name]:
+                raise ValueError("unreviewed screenshot: " + name)
+            collected[name] = data
+            continue
         text = data.decode("utf-8")
         if "\0" in text or any(re.search(pattern, text) for pattern in RULES):
             raise ValueError("sensitive pattern or binary in " + name)
@@ -65,14 +78,14 @@ def build(output, deny_file=None):
     with zipfile.ZipFile(output, mode="x") as z:
         for name in FILES:
             data = files[name]
-            info = zipfile.ZipInfo("iterm2-kit/" + name)
+            info = zipfile.ZipInfo("AgentPanes/" + name)
             info.create_system = 3
             info.external_attr = (stat.S_IFREG | (0o755 if data.startswith(b"#!") else 0o644)) << 16
             z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(output) as z:
-        if len(z.namelist()) != len(files) or any(z.read("iterm2-kit/" + n) != data for n, data in files.items()):
+        if len(z.namelist()) != len(files) or any(z.read("AgentPanes/" + n) != data for n, data in files.items()):
             raise ValueError("archive verification failed")
-    print(f"Verified {len(files)} source files. No links or binary assets.")
+    print(f"Verified {len(files)-len(SCREENSHOTS)} source files and {len(SCREENSHOTS)} reviewed screenshots.")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
-name: iterm2-kit
-description: 在用户的 Mac 上分步配置 iTerm2 本机终端及通过 SSH 连接的 Linux tmux -CC 工作台。用于换机、多服务器、分屏、粘贴截图、远端文件跳转及睡眠重连排障。
+name: agentpanes
+description: 在用户的 Mac 上分步配置 AgentPanes，包括 iTerm2 本机终端及通过 SSH 连接的 Linux tmux -CC 工作台。用于换机、多服务器、分屏、粘贴截图、远端文件跳转及睡眠重连排障。
 ---
 
 # 从这台 Mac 开始

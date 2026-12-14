@@ -1,4 +1,4 @@
-# Keep this tree source-only. Host-specific artifacts belong outside it.
+# Only reviewed screenshots belong in the tree. Host-specific artifacts belong outside it.
 .DS_Store
 __pycache__/
 *.py[cod]
@@ -6,6 +6,9 @@ __pycache__/
 *.log*
 *.plist
 *.png
+!/docs/images/workspace.png
+!/docs/images/scrollback.png
+!/docs/images/clipboard.png
 *.sock
 *.pem
 *.key

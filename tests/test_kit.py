@@ -59,6 +59,7 @@ class Kit(unittest.TestCase):
             local = rendered("")
             remote = rendered("one")
             all_profiles = local + remote + rendered("two")
+            self.assertTrue(all(p["Name"].startswith("AgentPanes · ") for p in all_profiles))
             self.assertEqual(len({p["Guid"] for p in all_profiles}), 10)
             self.assertEqual(remote, rendered("one"))
             self.assertEqual([shlex.split(p["Command"])[-1] for p in remote],
@@ -207,6 +208,12 @@ sys.stdout.buffer.write("中文\x1b[201~test".encode())
         dest = self.home / "kit"
         shutil.copytree(ROOT, dest, ignore=shutil.ignore_patterns(".git", "__pycache__"))
         self.assertEqual(len(package.collect(dest)), len(package.FILES))
+        shot = dest / "docs/images/workspace.png"
+        approved = shot.read_bytes()
+        shot.write_bytes(approved + b"not-reviewed")
+        with self.assertRaisesRegex(ValueError, "unreviewed screenshot"):
+            package.collect(dest)
+        shot.write_bytes(approved)
         extra = dest / ".env"
         extra.write_text("unexpected")
         with self.assertRaises(ValueError):

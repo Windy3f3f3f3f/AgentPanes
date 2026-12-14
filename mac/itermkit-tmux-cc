@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clean iTerm2 `tmux -CC` SSH wrapper for macOS -> remote iTermKit.
+"""Clean iTerm2 `tmux -CC` SSH wrapper for macOS -> remote AgentPanes.
 
 Prevents client-side iTerm2 hangs, false disconnects, and error popups on lossy Wi-Fi / sleep:
 1. Redirects OpenSSH stderr (`Broken pipe`, `Timeout`) to `~/.cache/itermkit/tmux-cc.log`

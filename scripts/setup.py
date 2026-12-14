@@ -54,7 +54,7 @@ def profiles(host="", paste=True):
         if name.endswith("Dark"):
             p.update(copy.deepcopy(theme["dark"]))
         p["Guid"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"itermkit:{host}:{name}")).upper()
-        p["Name"] = f"iTermKit · {label} · {name}"
+        p["Name"] = f"AgentPanes · {label} · {name}"
         p["Normal Font"] = "Menlo-Regular 12"
         p["Use Non-ASCII Font"] = False
         p["Transparency"] = 0.0
