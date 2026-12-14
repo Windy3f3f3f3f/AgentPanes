@@ -6,7 +6,7 @@
 
 ![AgentPanes 在 iTerm2 里显示三个独立的远端窗格。左栏是代码改动，中栏是审查意见，右栏是测试和请求日志。](docs/images/workspace.png)
 
-*实拍于 Mac 的 iTerm2 3.7.9，连接 Linux 上的 tmux 3.8。窗口、标签页和翻页操作均为实拍。项目、对话和测试输出为演示数据。*
+*实拍于 Mac 的 iTerm2 3.7.9，连接 Linux 上的 tmux 3.8。两个标签页和其中的分屏来自同一组远端 tmux 会话。项目、对话和测试输出为演示数据。*
 
 AgentPanes 负责配置终端、会话和剪贴板。你在各自的窗格里启动 Agent，选择项目、模型和权限。
 
@@ -21,20 +21,22 @@ AgentPanes 使用 [iTerm2 的 tmux 集成](https://iterm2.com/documentation-tmux
 
 ![同一个窗口翻页后，右边显示第 25 到 49 条历史请求。左侧补丁、中间审查意见和顶部标签栏保持原位。](docs/images/scrollback.png)
 
-右栏回到了第 25 条请求，左栏的代码和中栏的审查意见留在原位。你可以一边翻报错，一边对照修改。
+右栏回到了第 25 条请求。翻页前后，左栏的补丁、中栏的审查意见和标签栏逐像素相同。此时服务器上的 tmux 也没有进入复制模式（`pane_in_mode=0`）。这组截图展示的是独立回滚，实际流畅度还取决于输出量和本机负载。
 
 </details>
 
 ## 和常见用法比，差别在哪？
 
-| 怎么用 | 分屏和滚动 | 更适合的场景 |
+| 工作方式 | 谁负责分屏和滚动 | 断线后怎么接回 |
 |---|---|---|
-| 普通 SSH + 服务器上的 tmux | tmux 统一画分屏。查某一列的历史通常要用它的复制模式 | 各种终端都能接入，熟悉 tmux 键位就能工作 |
-| VS Code Remote - SSH，单个终端里再开 tmux | VS Code 看到一个终端，里面的多列仍由服务器绘制。VS Code 自己拆出的多个终端则可以分别滚动 | 经常在编辑器、文件树、断点和终端之间切换 |
-| iTerm2 直接连 `tmux -CC` | 远端窗口和窗格已经可以用本机标签页和分屏操作 | 只需要原生分屏，愿意自行管理 SSH 和 Profile |
-| **AgentPanes** | 在原生分屏上加了按主机生成的配置、自动均分、远端截图粘贴、文件跳转和断线处理 | 常驻多个远端 Agent，反复贴图、读日志、换网络或换 Mac |
+| 普通 SSH + tmux | 远端 tmux 画分屏。单独查看某一列的历史通常要进复制模式 | SSH 登录后用 `tmux attach` |
+| [VS Code Remote - SSH](https://code.visualstudio.com/docs/remote/ssh) 里再开 tmux | 同一个集成终端里的多列仍由 tmux 绘制。文件树、调试器和终端都在同一窗口 | 在远端终端重新附加到原 tmux 会话 |
+| [VS Code 自己拆分终端](https://code.visualstudio.com/docs/terminal/basics#_groups-split-panes) | VS Code 管理多个终端，分别滚动、选字。适合边调试边改文件 | 支持[进程重连和重新启动](https://code.visualstudio.com/docs/terminal/advanced#_persistent-sessions)。重启 shell 时，原任务未必还在 |
+| [WezTerm 的 SSH 多路复用](https://wezterm.org/multiplexing.html#ssh-domains) | 也支持本地原生窗格和回滚。远端需要安装兼容的 WezTerm | 重新连接仍在运行的远端 WezTerm 服务 |
+| iTerm2 直接连 `tmux -CC` | 已有 Mac 原生标签页和分屏，主机配置和贴图流程由你安排 | 再次通过 SSH 运行 `tmux -CC attach` |
+| **AgentPanes** | 用 iTerm2 原生窗格，加上按主机配置、自动均分、截图上传和文件跳转 | 按 `⌘O` 选原主机和会话，连接助手处理断线收尾 |
 
-可以继续用 [VS Code 的远程编辑器](https://code.visualstudio.com/docs/remote/ssh) 看文件和调试。想把多个终端都放进编辑区时，也可以用它的[终端分组](https://code.visualstudio.com/docs/terminal/basics#_groups-split-panes)。两种工作流可以一起用。
+如果你主要在编辑器里调试，VS Code 自己分屏就很方便。需要在多个系统间共用同一种终端，可以考虑 WezTerm。**如果你用 Mac 同时盯着几个远端 Agent，又想继续在 VS Code 看代码**，可以把终端交给 AgentPanes，点击文件路径时再切回编辑器。
 
 ## 从一张截图到一处改动
 
@@ -64,7 +66,7 @@ AgentPanes 使用 [iTerm2 的 tmux 集成](https://iterm2.com/documentation-tmux
 
 ## 在新 Mac 上配好
 
-需要 Mac 上的 iTerm2、能登录 Linux 的 SSH 别名，以及服务器上的 tmux。截图功能需要 Swift 编译器。服务端推荐用已验证的 tmux 3.8，3.4 及以下请先升级。[安装手册](SKILL.md)会分别检查命令版本和已运行的服务。
+需要 Mac 上的 iTerm2、能登录 Linux 的 SSH 别名，以及服务器上的 tmux。截图功能需要 Swift 编译器。服务端推荐用已验证的 tmux 3.8。3.5 至 3.7 请先在 Sandbox 验证，3.4 及以下请先升级。[安装手册](SKILL.md)会分别检查命令版本和已运行的服务。
 
 在 GitHub 选 **Code → Download ZIP** 并解压，或直接克隆仓库。在这台 Mac 上启动能执行终端命令的 Agent，把下面这段发给它。把 `devbox` 换成自己的 SSH 别名。
 
