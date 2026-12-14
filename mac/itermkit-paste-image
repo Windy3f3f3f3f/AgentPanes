@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""iTerm2 Coprocess / tmux-CC image paste helper for macOS.
+
+Reads an image from macOS NSPasteboard via ~/.local/lib/itermkit/itermkit-clip-png:
+- If an image is present: uploads PNG over a dedicated SSH connection to
+  remote ~/.cache/itermkit-clips/itermkit-clip-<ts>-<24hex>.png (0600, O_EXCL) — or
+  saves locally when --local is passed — and emits Bracketed Paste to stdout
+  (or delivers via tmux paste-buffer when --tmux-pane is specified).
+- If no image is present (itermkit-clip-png exit code 1): writes single byte \x16
+  in --mode ctrl-v, or nothing in --mode cmd-opt-v (exits 0 cleanly so iTerm2
+  does not pop an error dialog).
+- On helper/upload errors: logs diagnostic, exits 0 with empty stdout in
+  coprocess mode (never emitting bogus \x16), or exits 1 in --tmux-pane mode.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from itermkit_ssh import (
+    _ensure_private_dir, _pop_ssh_host_arg, _resolve_default_ssh_host, diagnostic, ssh_command,
+)
+
+MAX_CLIP_BYTES = 50 * 1024 * 1024
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,255}$")
+REMOTE_PATH_RE = re.compile(r"^/[^\x00-\x1f'\"`$;|&<>(){}\[\]*?\\]+/itermkit-clip-\d+-[0-9a-f]{24}\.png$")
+
+REMOTE_UPLOAD_SNIPPET = """
+import os, re, stat, sys, time
+MAX_BYTES = 50 * 1024 * 1024
+expected = int(sys.argv[1])
+nonce = sys.argv[2] if len(sys.argv) > 2 else ""
+if expected <= 0 or expected > MAX_BYTES or not re.fullmatch(r"[0-9a-f]{24}", nonce):
+    sys.exit(1)
+uid = os.getuid()
+clip_dir = os.path.expanduser("~/.cache/itermkit-clips")
+os.makedirs(clip_dir, mode=0o700, exist_ok=True)
+st_dir = os.lstat(clip_dir)
+if not stat.S_ISDIR(st_dir.st_mode) or stat.S_ISLNK(st_dir.st_mode) or st_dir.st_uid != uid:
+    sys.exit(1)
+if (st_dir.st_mode & 0o077) != 0:
+    os.chmod(clip_dir, 0o700)
+clip_re = re.compile(r"^itermkit-clip-\\d+-[0-9a-f]{24}\\.png$")
+try:
+    with os.scandir(clip_dir) as it:
+        for entry in it:
+            name = entry.name
+            if not (name.startswith("itermkit-clip-") and name.endswith(f"-{nonce}.png")):
+                continue
+            if not clip_re.fullmatch(name):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and st.st_uid == uid
+                    and stat.S_IMODE(st.st_mode) == 0o600
+                    and st.st_size == expected
+                ):
+                    print(entry.path)
+                    sys.exit(0)
+            except OSError:
+                pass
+except OSError:
+    pass
+ts = int(time.time())
+path = ""
+fd = -1
+for offset in range(8):
+    cand = os.path.join(clip_dir, f"itermkit-clip-{ts + offset}-{nonce}.png")
+    try:
+        fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        path = cand
+        break
+    except FileExistsError:
+        continue
+if not path or fd < 0:
+    sys.exit(1)
+total = 0
+try:
+    while True:
+        chunk = sys.stdin.buffer.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_BYTES or total > expected:
+            raise ValueError("upload exceeds max/expected size")
+        view = memoryview(chunk)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+    if total != expected:
+        raise ValueError("short upload")
+except Exception:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    sys.exit(1)
+os.close(fd)
+try:
+    cutoff = time.time() - 3 * 86400
+    deadline = time.monotonic() + 0.0045
+    seen_clips = 0
+    with os.scandir(clip_dir) as it:
+        for entry in it:
+            if time.monotonic() >= deadline:
+                break
+            name = entry.name
+            if not (name.startswith("itermkit-clip-") and name.endswith(".png")):
+                continue
+            if not clip_re.fullmatch(name):
+                continue
+            seen_clips += 1
+            if seen_clips > 200:
+                break
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_mtime < cutoff:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
+except OSError:
+    pass
+print(path)
+""".strip()
+
+
+
+def _format_paste_token(clip_path: str) -> str:
+    if any(ch.isspace() for ch in clip_path):
+        return f"{shlex.quote(clip_path)} "
+    return f"{clip_path} "
+
+
+def _log_diag(msg: str) -> None:
+    diagnostic("paste", msg)
+
+
+def _log_ssh_stderr(err_bytes: bytes | str | None) -> None:
+    if err_bytes:
+        diagnostic("paste", "ssh")
+
+
+def _write_utf8_chunked(stream, payload: bytes, chunk_bytes: int = 768, delay_s: float = 0.002) -> None:
+    offset = 0
+    n = len(payload)
+    while offset < n:
+        end = min(n, offset + chunk_bytes)
+        if end < n:
+            min_end = max(offset + 1, end - 4)
+            orig_end = end
+            while end > offset and (payload[end] & 0xC0) == 0x80:
+                end -= 1
+                if end < min_end:
+                    end = orig_end
+                    break
+        stream.write(payload[offset:end])
+        stream.flush()
+        offset = end
+        if offset < n:
+            time.sleep(delay_s)
+
+
+def _truncate_utf8_bytes(data: bytes, max_bytes: int) -> bytes:
+    if max_bytes <= 0:
+        return b""
+    if len(data) <= max_bytes:
+        return data
+    end = max_bytes
+    start = end - 1
+    while start > max(0, end - 4) and (data[start] & 0xC0) == 0x80:
+        start -= 1
+    if (data[start] & 0xC0) == 0x80:
+        return data[:start]
+    try:
+        data[start:end].decode("utf-8", "strict")
+        return data[:end]
+    except UnicodeDecodeError:
+        return data[:start]
+
+
+def _sanitize_bracketed_paste_bytes(data: bytes) -> bytes:
+    while b"\x1b[200~" in data or b"\x1b[201~" in data:
+        data = data.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"")
+    data = data.replace(b"\r\n", b"\r").replace(b"\n", b"\r")
+    return _truncate_utf8_bytes(data, MAX_CLIP_BYTES)
+
+
+def _save_local_clip(tmp_path: str) -> str:
+    uid = os.getuid()
+    clip_dir = os.path.expanduser("~/.cache/itermkit-clips")
+    os.makedirs(clip_dir, mode=0o700, exist_ok=True)
+    st_dir = os.lstat(clip_dir)
+    if not stat.S_ISDIR(st_dir.st_mode) or stat.S_ISLNK(st_dir.st_mode) or st_dir.st_uid != uid:
+        raise RuntimeError(f"unsafe local clip dir: {clip_dir}")
+    if (st_dir.st_mode & 0o077) != 0:
+        os.chmod(clip_dir, 0o700)
+    nonce = secrets.token_hex(12)
+    ts = int(time.time())
+    dst = ""
+    fd = -1
+    for offset in range(8):
+        cand = os.path.join(clip_dir, f"itermkit-clip-{ts + offset}-{nonce}.png")
+        try:
+            fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            dst = cand
+            break
+        except FileExistsError:
+            continue
+    if not dst or fd < 0:
+        raise RuntimeError("failed to allocate local clip filename")
+    try:
+        with open(tmp_path, "rb") as src_f:
+            while True:
+                chunk = src_f.read(65536)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    clip_re = re.compile(r"^itermkit-clip-\d+-[0-9a-f]{24}\.png$")
+    try:
+        cutoff = time.time() - 3 * 86400
+        deadline = time.monotonic() + 0.0045
+        seen_clips = 0
+        with os.scandir(clip_dir) as it:
+            for entry in it:
+                if time.monotonic() >= deadline:
+                    break
+                name = entry.name
+                if not (name.startswith("itermkit-clip-") and name.endswith(".png")):
+                    continue
+                if not clip_re.fullmatch(name):
+                    continue
+                seen_clips += 1
+                if seen_clips > 200:
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_mtime < cutoff:
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return dst
+
+
+def main() -> int:
+    _pop_ssh_host_arg()
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--mode", choices=["cmd-v", "ctrl-v", "cmd-opt-v"], default="cmd-opt-v")
+    parser.add_argument("--local", action="store_true", help="Save image to local ~/.cache/itermkit-clips without SSH")
+    parser.add_argument("--pasteboard", default="")
+    parser.add_argument("--tmux-pane", default="")
+    parser.add_argument("--tmux-socket", default="")
+    args = parser.parse_args()
+
+    clip_bin = os.environ.get("ITERMKIT_MACOS_CLIP_PNG") or os.path.expanduser(
+        "~/.local/lib/itermkit/itermkit-clip-png"
+    )
+    ssh_host = ""
+    if not args.local:
+        ssh_host = _resolve_default_ssh_host()
+        if not ssh_host or ssh_host.startswith("-") or not SSH_HOST_RE.fullmatch(ssh_host):
+            err_h = f"invalid SSH host: {ssh_host!r}"
+            _log_diag(err_h)
+            if args.tmux_pane:
+                sys.stderr.write(f"itermkit-paste-image: {err_h}\n")
+                return 2
+            return 0
+
+    priv_tmp_dir = os.path.expanduser("~/.cache/itermkit")
+    tmp_dir_arg = priv_tmp_dir if _ensure_private_dir(priv_tmp_dir) else None
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="itermkit-clip-", suffix=".png", dir=tmp_dir_arg)
+        os.close(fd)
+
+        clip_cmd = [clip_bin, "read", tmp_path]
+        if args.pasteboard:
+            clip_cmd.extend(["--pasteboard", args.pasteboard])
+
+        clip_res = None
+        clip_err = ""
+        try:
+            clip_res = subprocess.run(
+                clip_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            clip_err = f"itermkit-clip-png failed: {exc}"
+
+        if clip_res is None:
+            _log_diag(clip_err)
+            if args.tmux_pane:
+                sys.stderr.write(f"itermkit-paste-image: {clip_err}\n")
+                return 1
+            return 0
+
+        if clip_res.returncode == 1:
+            if not args.tmux_pane:
+                if args.mode == "ctrl-v":
+                    sys.stdout.buffer.write(b"\x16")
+                    sys.stdout.buffer.flush()
+                elif args.mode == "cmd-v":
+                    txt_cmd = [clip_bin, "read-text"]
+                    if args.pasteboard:
+                        txt_cmd.extend(["--pasteboard", args.pasteboard])
+                    try:
+                        txt_res = subprocess.run(
+                            txt_cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                        )
+                        if txt_res.returncode == 0 and txt_res.stdout:
+                            # Strip any bracketed-paste escape sequences to fixed point to prevent
+                            # nested-sequence breakout, normalize newlines to CR like standard
+                            # xterm/iTerm2 paste, and truncate safely on UTF-8 character boundaries.
+                            raw_txt = _sanitize_bracketed_paste_bytes(txt_res.stdout)
+                            payload = b"\x1b[200~" + raw_txt + b"\x1b[201~"
+                            if len(payload) <= 900 or payload.isascii():
+                                sys.stdout.buffer.write(payload)
+                                sys.stdout.buffer.flush()
+                            else:
+                                _write_utf8_chunked(sys.stdout.buffer, payload)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        _log_diag(f"itermkit-clip-png read-text failed: {exc}")
+            return 0
+
+        if clip_res.returncode != 0:
+            err_msg = f"itermkit-clip-png unexpected exit {clip_res.returncode}"
+            _log_diag(err_msg)
+            if args.tmux_pane:
+                sys.stderr.write(f"itermkit-paste-image: {err_msg}\n")
+                return 1
+            return 0
+
+        if not os.path.isfile(tmp_path):
+            err_msg = "itermkit-clip-png exited 0 but output file missing"
+            _log_diag(err_msg)
+            if args.tmux_pane:
+                sys.stderr.write(f"itermkit-paste-image: {err_msg}\n")
+                return 1
+            return 0
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+
+        local_size = os.path.getsize(tmp_path)
+        if local_size <= 0 or local_size > MAX_CLIP_BYTES:
+            err_msg = f"clipboard PNG size out of bounds: {local_size} bytes"
+            _log_diag(err_msg)
+            if args.tmux_pane:
+                sys.stderr.write(f"itermkit-paste-image: {err_msg}\n")
+                return 1
+            return 0
+
+        if args.local:
+            try:
+                local_clip = _save_local_clip(tmp_path)
+            except Exception as exc:
+                _log_diag(f"local clip save failed: {exc}")
+                if args.tmux_pane:
+                    sys.stderr.write(f"itermkit-paste-image: {exc}\n")
+                    return 1
+                return 0
+            paste_tok = _format_paste_token(local_clip)
+            if args.tmux_pane:
+                buf_name = f"itermkit_clip_{os.getpid()}_{int(time.time() * 1000)}"
+                tmux_prefix = ["tmux", "-L", "itermkit"] if not args.tmux_socket else ["tmux"]
+                if args.tmux_socket:
+                    tmux_prefix.extend(["-L", args.tmux_socket])
+                r1 = subprocess.run([*tmux_prefix, "set-buffer", "-b", buf_name, "--", paste_tok], capture_output=True)
+                r2 = subprocess.run([*tmux_prefix, "paste-buffer", "-d", "-p", "-r", "-b", buf_name, "-t", args.tmux_pane], capture_output=True) if r1.returncode == 0 else r1
+                if r2.returncode != 0:
+                    sys.stderr.write("itermkit-paste-image: local tmux paste-buffer failed\n")
+                    return 1
+                print(local_clip)
+                return 0
+            sys.stdout.buffer.write(f"\x1b[200~{paste_tok}\x1b[201~".encode("utf-8"))
+            sys.stdout.buffer.flush()
+            return 0
+
+
+        client_nonce = secrets.token_hex(12)
+        remote_cmd = (
+            f"python3 -c {shlex.quote(REMOTE_UPLOAD_SNIPPET)} "
+            f"{shlex.quote(str(local_size))} {shlex.quote(client_nonce)}"
+        )
+        # Do not retry uploads across hostname changes or ambiguous failures.
+        upload_timeout = min(45.0, max(10.0, 7.0 + (local_size / (512.0 * 1024.0))))
+        remote_path = ""
+        upload_err = ""
+        try:
+            with open(tmp_path, "rb") as png_in:
+                up_res = subprocess.run(ssh_command(ssh_host, remote_cmd), stdin=png_in,
+                                        capture_output=True, timeout=upload_timeout)
+            cand = up_res.stdout.decode("utf-8", "replace").strip()
+            if (up_res.returncode == 0 and REMOTE_PATH_RE.fullmatch(cand)
+                    and cand.endswith("-" + client_nonce + ".png")):
+                remote_path = cand
+            else:
+                upload_err = f"ssh upload failed or invalid response (exit {up_res.returncode})"
+        except (OSError, subprocess.TimeoutExpired):
+            upload_err = "ssh upload failed"
+        if not remote_path:
+            _log_diag(upload_err or "ssh upload failed")
+            if args.tmux_pane:
+                sys.stderr.write(f"itermkit-paste-image: {upload_err}\n")
+                return 1
+            return 0
+
+        paste_tok = _format_paste_token(remote_path)
+        if args.tmux_pane:
+            buf_name = f"itermkit_clip_{os.getpid()}_{int(time.time() * 1000)}"
+            tmux_prefix = ["tmux", "-L", "itermkit"] if not args.tmux_socket else ["tmux"]
+            if args.tmux_socket:
+                tmux_prefix.extend(["-L", args.tmux_socket])
+            set_cmd = [*tmux_prefix, "set-buffer", "-b", buf_name, "--", paste_tok]
+            paste_cmd = [*tmux_prefix, "paste-buffer", "-d", "-p", "-r", "-b", buf_name, "-t", args.tmux_pane]
+            remote_tmux = (
+                " ".join(shlex.quote(p) for p in set_cmd)
+                + " && "
+                + " ".join(shlex.quote(p) for p in paste_cmd)
+            )
+            tk_res = None
+            timed_out = False
+            exc_msg = ""
+            try:
+                tk_res = subprocess.run(
+                    ssh_command(ssh_host, remote_tmux),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    close_fds=True,
+                    timeout=6,
+                )
+                _log_ssh_stderr(tk_res.stderr)
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                _log_ssh_stderr(exc.stderr)
+                exc_msg = str(exc)
+            except OSError as exc:
+                _log_diag(f"tmux paste-buffer exception: {exc}")
+                sys.stderr.write(f"itermkit-paste-image: {exc}\n")
+                return 1
+
+            if timed_out or (tk_res is not None and tk_res.returncode == 255):
+                _log_diag("uncertain paste-buffer delivery; not re-pasting to avoid duplicate")
+                detail = exc_msg or "ssh exited 255"
+                sys.stderr.write(
+                    f"itermkit-paste-image: uncertain paste-buffer delivery ({detail}); not re-pasting\n"
+                )
+                return 1
+
+            if tk_res is not None and tk_res.returncode != 0:
+                _log_diag(f"tmux paste-buffer exited {tk_res.returncode}")
+                sys.stderr.write("itermkit-paste-image: tmux paste-buffer failed\n")
+                return 1
+            print(remote_path)
+            return 0
+
+        # Emit inside Bracketed Paste (\x1b[200~...\x1b[201~) so Gemini CLI (agy),
+        # Claude Code, and Codex recognize the image attachment pill immediately
+        # rather than treating the path as hand-typed characters.
+        sys.stdout.buffer.write(f"\x1b[200~{paste_tok}\x1b[201~".encode("utf-8"))
+        sys.stdout.buffer.flush()
+        return 0
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

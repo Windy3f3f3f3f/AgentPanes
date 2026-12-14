@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Run a dedicated tmux server. Never migrate or detach an existing session."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+SOCKET = "itermkit"
+LIB = Path.home() / ".local/lib/itermkit"
+
+
+def version(text):
+    match = re.fullmatch(r"(?:tmux )?(\d+)\.(\d+)[a-z]?", text.strip())
+    if not match:
+        raise SystemExit("Cannot identify tmux version. Check the non-interactive SSH PATH.")
+    return tuple(map(int, match.groups()))
+
+
+def check():
+    if sys.platform != "linux" or sys.version_info < (3, 9):
+        raise SystemExit("Server requires Linux and Python 3.9+")
+    os.environ["PATH"] = str(Path.home() / ".local/bin") + os.pathsep + os.environ.get("PATH", "")
+    binary = shutil.which("tmux")
+    if not binary:
+        raise SystemExit("Missing tmux. Install a stable tmux on this Linux host.")
+    client = subprocess.check_output([binary, "-V"], text=True, timeout=4).strip()
+    v = version(client)
+    if v <= (3, 4):
+        raise SystemExit(f"{client}: old control mode. Upgrade tmux on this host before using -CC.")
+    if v < (3, 8):
+        print("Earlier than the tested tmux 3.8. Verify first in Sandbox.", file=sys.stderr)
+    running = subprocess.run(
+        [binary, "-N", "-L", SOCKET, "list-sessions", "-F", "#{version}"],
+        capture_output=True, text=True, timeout=4, env=dict(os.environ, LC_ALL="C"))
+    if not running.returncode:
+        live = running.stdout.splitlines()[0]
+        if client != "tmux " + live:
+            raise SystemExit(f"{client}, running server {live}. Save work and migrate separately.")
+    elif any(hint in running.stderr.lower() for hint in
+             ("no such file or directory", "no server running", "connection refused")):
+        live = "absent"
+    else:
+        raise SystemExit("Cannot inspect dedicated tmux socket. Check permissions and version.")
+    return binary, client, live
+
+
+if __name__ == "__main__":
+    binary, client, live = check()
+    if sys.argv[1:] == ["--check"]:
+        print(f"{client} server={live}")
+    elif (sys.argv[1:6] == ["-u", "-CC", "new-session", "-A", "-s"] and len(sys.argv) == 7
+          and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", sys.argv[6])):
+        os.execv(binary, [binary, "-L", SOCKET, "-f", str(LIB / "tmux.conf"), *sys.argv[1:]])
+    else:
+        raise SystemExit("Expected --check or a named control-mode session.")

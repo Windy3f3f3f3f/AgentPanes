@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Open Cmd+Click Semantic History targets from iTerm2 on macOS.
+
+URLs (http://, https://, mailto:) open locally via /usr/bin/open with zero SSH.
+Resolve remote paths on the selected server and launch the editor on this Mac.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from urllib.parse import quote as url_quote
+
+from itermkit_ssh import _pop_ssh_host_arg, _resolve_default_ssh_host, diagnostic, ssh_command
+
+REMOTE_OPENER_EXPR = '"$HOME/.local/lib/itermkit/itermkit-tmux-open-link"'
+URL_RE = re.compile(r"^(?:https?://|mailto:)", re.IGNORECASE)
+PY_TRACEBACK_RE = re.compile(r'^File\s+"([^"\n]+)",\s*line\s+(\d+)$')
+LOCAL_SUFFIX_RE = re.compile(
+    r"^(.*?)(?::(\d+)(?:-\d+|:(\d+))?|#L(\d+)(?:C(\d+))?(?:-L?\d+)?|\((\d+)(?:,(\d+))?\):?)$"
+)
+PROTO_REL_URL_RE = re.compile(
+    r"^//((?:\d{1,3}(?:\.\d{1,3}){3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?::\d+)?/\S*)$"
+)
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,255}$")
+LINE_COL_RE = re.compile(r"^\d+(?::\d+)?$")
+HAS_LINE_SUFFIX_RE = re.compile(
+    r"(?::\d+(?:-\d+|:\d+)?|#L\d+(?:C\d+)?(?:-L?\d+)?|\(\d+(?:,\d+)?\):?|\"?,\s*line\s+\d+)$",
+    re.IGNORECASE,
+)
+CJK_TRAILING_PUNCT = "，。；：！？、（）【】《》「」『』〔〕“”‘’"
+URL_TRAILING_STRIP = ".,;:!?)]}'\"" + CJK_TRAILING_PUNCT
+
+def _strip_trailing_cjk_punct(value: str) -> str:
+    return value.rstrip(CJK_TRAILING_PUNCT)
+
+
+def clean_url_tail(url: str) -> str:
+    url = url.rstrip(CJK_TRAILING_PUNCT)
+    while url and url[-1] in URL_TRAILING_STRIP:
+        if url[-1] == ")" and url.count("(") >= url.count(")"):
+            break
+        if url[-1] == "]" and url.count("[") >= url.count("]"):
+            break
+        url = url[:-1]
+    return url
+
+
+def _append_bounded_log(msg: str) -> None:
+    diagnostic("open", msg)
+
+
+def _find_mac_editor_cli() -> str | None:
+    override = os.environ.get("ITERMKIT_MAC_CODE_BIN", "").strip()
+    if override == "NONE":
+        return None
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override
+        return None
+    if sys.platform != "darwin":
+        return None
+    for cand in (
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+        "/usr/local/bin/code",
+        "/opt/homebrew/bin/code",
+        "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+        "/usr/local/bin/cursor",
+        "/opt/homebrew/bin/cursor",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _resolve_local_file_spec(raw_spec: str, cwd: str) -> tuple[str, int | None, int | None] | None:
+    s = raw_spec.strip()
+    if not s:
+        return None
+    line_no: int | None = None
+    col_no: int | None = None
+    m_tb = PY_TRACEBACK_RE.match(s)
+    if m_tb:
+        s = m_tb.group(1)
+        line_no = int(m_tb.group(2))
+    else:
+        if s.lower().startswith("file://"):
+            from urllib.parse import unquote, urlparse
+            u = urlparse(s)
+            s = unquote(u.path or "")
+            if u.fragment:
+                mf = re.match(r"^L(\d+)(?:C(\d+))?", u.fragment, re.IGNORECASE)
+                if mf:
+                    line_no = int(mf.group(1))
+                    if mf.group(2):
+                        col_no = int(mf.group(2))
+        m_suf = LOCAL_SUFFIX_RE.match(s)
+        if m_suf and m_suf.group(1):
+            s = m_suf.group(1)
+            ln_str = m_suf.group(2) or m_suf.group(4) or m_suf.group(6)
+            cl_str = m_suf.group(3) or m_suf.group(5) or m_suf.group(7)
+            if ln_str:
+                line_no = int(ln_str)
+            if cl_str:
+                col_no = int(cl_str)
+    s = os.path.expanduser(s)
+    base_cwd = os.path.expanduser(cwd)
+    if not os.path.isabs(s) and not os.path.isabs(base_cwd):
+        return None
+    cands = [s] if os.path.isabs(s) else [os.path.join(base_cwd, s)]
+    if not os.path.isabs(s) and (s.startswith("a/") or s.startswith("b/")):
+        cands.append(os.path.join(base_cwd, s[2:]))
+    for cand in cands:
+        norm = os.path.abspath(cand)
+        if os.path.isfile(norm):
+            return norm, line_no, col_no
+    return None
+
+
+def _find_local_tmux_open_link() -> str | None:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (
+        os.environ.get("ITERMKIT_LOCAL_OPENER", "").strip(),
+        os.path.expanduser("~/.local/lib/itermkit/itermkit-tmux-open-link"),
+        os.path.abspath(os.path.join(here, "..", "server", "itermkit-tmux-open-link")),
+    ):
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _run_local_semantic_resolver(raw_spec: str, cwd: str, prefix: str, suffix: str) -> str | None:
+    opener = _find_local_tmux_open_link()
+    if not opener:
+        return None
+    req = json.dumps(
+        {
+            "target": raw_spec,
+            "cwd": cwd,
+            "prefix": prefix[-4096:],
+            "suffix": suffix[:4096],
+            "dry_run": True,
+        },
+        ensure_ascii=False,
+    )
+    env = dict(os.environ, TMUX="", TMUX_PANE="")
+    try:
+        res = subprocess.run(
+            [sys.executable, "-B", opener, "--resolve-request-stdin"],
+            input=req,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+            timeout=3.0,
+        )
+        if res.returncode == 0 and (res.stdout or "").strip():
+            return res.stdout.strip().splitlines()[0]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _open_local_target(raw_path_spec: str, cwd: str, prefix: str, suffix: str, dry_run: bool, quiet_exit: bool) -> int:
+    open_bin = os.environ.get("ITERMKIT_MAC_OPEN_URI_BIN", "").strip() or "/usr/bin/open"
+    stitched = _run_local_semantic_resolver(raw_path_spec, cwd, prefix, suffix)
+    if stitched:
+        parts = stitched.split("\t")
+        if parts[0] == "file" and len(parts) >= 2 and os.path.isfile(parts[1]):
+            abs_path = parts[1]
+            line_no = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+            col_no = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else None
+            goto_spec = abs_path + (f":{line_no}" if line_no else "") + (f":{col_no}" if line_no and col_no else "")
+            if dry_run:
+                print(f"file\t{goto_spec}")
+                return 0
+            code_bin = _find_mac_editor_cli()
+            if code_bin:
+                try:
+                    rc_ed = subprocess.run(
+                        [code_bin, "--reuse-window", "--goto", goto_spec],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=8,
+                    )
+                    if rc_ed.returncode == 0:
+                        return 0
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if os.path.isfile(open_bin) and os.access(open_bin, os.X_OK):
+                res2 = subprocess.run([open_bin, "-g", abs_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return 0 if quiet_exit else res2.returncode
+            return 0 if quiet_exit else 1
+
+    if URL_RE.match(raw_path_spec):
+        url_val = clean_url_tail(raw_path_spec)
+        if dry_run:
+            print(f"url\t{url_val}")
+            return 0
+        res = subprocess.run([open_bin, url_val], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0 if quiet_exit else res.returncode
+    if PROTO_REL_URL_RE.match(raw_path_spec) and not os.path.exists(raw_path_spec):
+        url_val = clean_url_tail("https:" + raw_path_spec)
+        if dry_run:
+            print(f"url\t{url_val}")
+            return 0
+        res = subprocess.run([open_bin, url_val], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0 if quiet_exit else res.returncode
+
+    resolved = _resolve_local_file_spec(raw_path_spec, cwd)
+    if not resolved:
+        msg = f"itermkit-open: unresolved local path: {raw_path_spec!r} (cwd={cwd!r})\n"
+        if not quiet_exit:
+            sys.stderr.write(msg)
+            return 1
+        _append_bounded_log(msg)
+        return 0
+    abs_path, line_no, col_no = resolved
+    goto_spec = abs_path
+    if line_no and line_no > 0:
+        goto_spec += f":{line_no}"
+        if col_no and col_no > 0:
+            goto_spec += f":{col_no}"
+    if dry_run:
+        print(f"file\t{goto_spec}")
+        return 0
+    code_bin = _find_mac_editor_cli()
+    if code_bin:
+        try:
+            res = subprocess.run(
+                [code_bin, "--reuse-window", "--goto", goto_spec],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                return 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if os.path.isfile(open_bin) and os.access(open_bin, os.X_OK):
+        res2 = subprocess.run([open_bin, "-g", abs_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0 if quiet_exit else res2.returncode
+    return 0 if quiet_exit else 1
+
+
+def _open_remote_file_on_mac(ssh_host: str, resolved_path: str, line_no: int | None, col_no: int | None) -> bool:
+    if not resolved_path.startswith("/") or not SSH_HOST_RE.fullmatch(ssh_host) or ssh_host.startswith("-"):
+        return False
+    goto_spec = resolved_path
+    if line_no and line_no > 0:
+        goto_spec += f":{line_no}"
+        if col_no and col_no > 0:
+            goto_spec += f":{col_no}"
+
+    code_bin = _find_mac_editor_cli()
+    if code_bin:
+        try:
+            res = subprocess.run(
+                [code_bin, "--remote", f"ssh-remote+{ssh_host}", "--reuse-window", "--goto", goto_spec],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    open_bin = os.environ.get("ITERMKIT_MAC_OPEN_URI_BIN", "").strip() or (
+        "/usr/bin/open" if sys.platform == "darwin" else ""
+    )
+    if open_bin and os.path.isfile(open_bin) and os.access(open_bin, os.X_OK):
+        authority = url_quote(f"ssh-remote+{ssh_host}", safe="+-._~")
+        quoted_path = url_quote(resolved_path, safe="/:@+-._~")
+        eff_line = line_no if (line_no and line_no > 0) else 1
+        eff_col = col_no if (col_no and col_no > 0) else 1
+        uri = f"vscode://vscode-remote/{authority}{quoted_path}:{eff_line}:{eff_col}"
+        try:
+            res_uri = subprocess.run(
+                [open_bin, uri],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+            )
+            return res_uri.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return False
+
+
+def parse_args(argv: list[str]) -> tuple[bool, bool, bool, bool, bool, list[str]]:
+    dry_run = False
+    no_local_fallback = False
+    allow_local_file_fallback = False
+    quiet_exit = False
+    local_mode = False
+    pos: list[str] = []
+    after_dd = False
+    for arg in argv:
+        if not after_dd and arg == "--":
+            after_dd = True
+            continue
+        if not after_dd and arg == "--dry-run":
+            dry_run = True
+        elif not after_dd and arg == "--local":
+            local_mode = True
+        elif not after_dd and arg == "--no-local-fallback":
+            no_local_fallback = True
+        elif not after_dd and arg == "--allow-local-file-fallback":
+            allow_local_file_fallback = True
+        elif not after_dd and arg == "--quiet-exit":
+            quiet_exit = True
+        else:
+            pos.append(arg)
+    return dry_run, no_local_fallback, allow_local_file_fallback, quiet_exit, local_mode, pos
+
+
+def main() -> int:
+    _pop_ssh_host_arg()
+    dry_run, no_local_fallback, allow_local_file_fallback, quiet_exit, local_mode, pos_args = parse_args(sys.argv[1:])
+    if not pos_args or not pos_args[0].strip():
+        return 0
+
+    target = _strip_trailing_cjk_punct(pos_args[0].strip())
+    if not target:
+        return 0
+    if URL_RE.match(target):
+        target = clean_url_tail(target)
+
+    line = ""
+    cwd = ""
+    prefix = ""
+    suffix = ""
+    has_w_tag = False
+    untagged: list[str] = []
+    for tok in pos_args[1:]:
+        if tok.startswith("w:"):
+            has_w_tag = True
+            cwd = tok[2:].strip()
+        elif tok.startswith("p:"):
+            prefix = tok[2:]
+        elif tok.startswith("s:"):
+            suffix = tok[2:]
+        else:
+            untagged.append(tok.strip())
+
+    if len(untagged) == 1:
+        if LINE_COL_RE.fullmatch(untagged[0]):
+            line = untagged[0]
+        elif not has_w_tag:
+            cwd = untagged[0]
+    elif len(untagged) >= 2:
+        line = untagged[0]
+        if not has_w_tag:
+            cwd = untagged[1]
+
+    if PROTO_REL_URL_RE.fullmatch(target):
+        target = ("http:" if prefix.rstrip().lower().endswith("http:") else "https:") + target
+    if URL_RE.match(target):
+        # No trustworthy soft-wrap flag in Semantic History: a newline
+        # may start an unrelated path or credential. Open only the selection.
+        if dry_run:
+            print(f"url\t{target}")
+            return 0
+        opener = os.environ.get("ITERMKIT_MAC_OPEN_URI_BIN") or "/usr/bin/open"
+        res = subprocess.run([opener, target], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0 if quiet_exit else res.returncode
+
+    clean_target = target if URL_RE.match(target) else (target.rstrip(":") if target.endswith(":") else target)
+    if not clean_target:
+        return 0
+
+    if not URL_RE.match(clean_target) and line and LINE_COL_RE.fullmatch(line) and not HAS_LINE_SUFFIX_RE.search(clean_target):
+        raw_path_spec = f"{clean_target}:{line}"
+    else:
+        raw_path_spec = clean_target
+
+    if local_mode:
+        return _open_local_target(raw_path_spec, cwd, prefix, suffix, dry_run, quiet_exit)
+
+    ssh_host = _resolve_default_ssh_host()
+    if not ssh_host or ssh_host.startswith("-") or not SSH_HOST_RE.fullmatch(ssh_host):
+        err_host = f"itermkit-open: invalid SSH host: {ssh_host!r}\n"
+        if not quiet_exit:
+            sys.stderr.write(err_host)
+            return 1
+        _append_bounded_log(err_host)
+        return 0
+
+    use_resolve_click = not dry_run
+    opener_override = os.environ.get("ITERMKIT_REMOTE_OPENER", "").strip()
+    opener_expr = shlex.quote(opener_override) if opener_override else REMOTE_OPENER_EXPR
+    remote_cmd = f"python3 {opener_expr} --resolve-request-stdin"
+    request_payload = json.dumps(
+        {
+            "target": raw_path_spec,
+            "cwd": cwd,
+            "prefix": prefix[-2048:] if use_resolve_click else "",
+            "suffix": suffix[:2048] if use_resolve_click else "",
+            "dry_run": dry_run,
+        },
+        ensure_ascii=False,
+    )
+
+    try:
+        res = subprocess.run(ssh_command(ssh_host, remote_cmd), input=request_payload,
+                             capture_output=True, text=True, timeout=12)
+    except (OSError, subprocess.TimeoutExpired):
+        diagnostic("open", "ssh timed out")
+        return 0 if quiet_exit else 1
+    if res is not None and res.returncode == 0:
+        out_str = (res.stdout or "").strip()
+        if use_resolve_click and out_str.startswith("remote-file-json\t"):
+            raw_fb = out_str.split("\t", 1)[1].strip()
+            r_path = ""
+            r_line: int | None = None
+            r_col: int | None = None
+            try:
+                fb_obj = json.loads(raw_fb)
+                if isinstance(fb_obj, dict) and isinstance(fb_obj.get("path"), str):
+                    r_path = fb_obj["path"]
+                    lv = fb_obj.get("line")
+                    cv = fb_obj.get("col")
+                    if isinstance(lv, int) and lv > 0:
+                        r_line = lv
+                    if isinstance(cv, int) and cv > 0:
+                        r_col = cv
+            except json.JSONDecodeError:
+                r_path = ""
+            if r_path.startswith("/") and _open_remote_file_on_mac(ssh_host, r_path, r_line, r_col):
+                goto_out = r_path + (f":{r_line}" if r_line else "") + (f":{r_col}" if r_line and r_col else "")
+                if not quiet_exit:
+                    print(goto_out)
+                return 0
+            err_fb = f"itermkit-open: failed to launch local VS Code for {r_path!r}\n"
+            if not quiet_exit:
+                sys.stderr.write(err_fb)
+                return 1
+            _append_bounded_log(err_fb)
+            return 0
+        if dry_run and out_str.startswith("file\t"):
+            sys.stdout.write(res.stdout)
+            return 0
+        diagnostic("open", "invalid remote response")
+        return 0 if quiet_exit else 1
+
+    if (
+        allow_local_file_fallback
+        and not dry_run
+        and not no_local_fallback
+        and res is not None
+        and "unresolved file path:" in (res.stderr or "")
+        and os.path.isfile(clean_target)
+    ):
+        local_res = subprocess.run(
+            ["/usr/bin/open", "-g", clean_target],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return 0 if quiet_exit else local_res.returncode
+
+    err_text = res.stderr or "itermkit-open: unresolved path\n"
+    if err_text:
+        if not quiet_exit:
+            sys.stderr.write(err_text)
+            return 1
+        _append_bounded_log(err_text)
+        return 0
+    return 0 if quiet_exit else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""Resolve iTerm2 Semantic History input without side effects on either machine."""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+MAX_WRAP_LINES = 25
+PROTO_REL_URL_RE = re.compile(
+    r"^//((?:\d{1,3}(?:\.\d{1,3}){3}|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?::\d+)?/\S*)$"
+)
+CJK_PUNCT = "，。；：！？、（）【】《》「」『』〔〕“”‘’"
+BOX_CHARS = set("│┃▏▎▍▌▋▊▉║╭╮╯╰─━")
+STOP_CHARS = set(" \t\r\n<>\"'`|" + CJK_PUNCT)
+TRAILING_STRIP = ".,;:!?)]}'\"" + CJK_PUNCT
+STRIP_WRAP_NON_PAREN = "[]{}\"'`" + CJK_PUNCT
+STRIP_WRAP = "()" + STRIP_WRAP_NON_PAREN
+TRIM_TRAIL = ".,;:!?" + CJK_PUNCT
+
+CSI_SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
+OSC8_RE = re.compile(r"\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)")
+OTHER_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+PY_TB_RE = re.compile(
+    r'^File\s+(["\'])(.+?)\1\s*,\s*line\s+(\d+)(?:\s*,\s*in\s+.*)?$',
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class ParsedLine:
+    plain: str
+    underlined: list[bool]
+    osc8: list[str]
+
+
+def parse_ansi_line(raw: str) -> ParsedLine:
+    if "\x1b" not in raw:
+        n = len(raw)
+        return ParsedLine(raw, [False] * n, [""] * n)
+
+    plain_chunks: list[str] = []
+    under_flags: list[bool] = []
+    osc_urls: list[str] = []
+
+    is_under = False
+    cur_osc = ""
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\x1b":
+            m_sgr = CSI_SGR_RE.match(raw, i)
+            if m_sgr:
+                params = m_sgr.group(1)
+                if not params:
+                    is_under = False
+                else:
+                    semis = params.split(";")
+                    idx_s = 0
+                    while idx_s < len(semis):
+                        sub = semis[idx_s].split(":")
+                        head = sub[0]
+                        if head in ("38", "48", "58"):
+                            if len(sub) > 1:
+                                idx_s += 1
+                                continue
+                            if idx_s + 1 < len(semis):
+                                ctype = semis[idx_s + 1]
+                                if ctype == "5":
+                                    idx_s += 3
+                                    continue
+                                if ctype == "2":
+                                    idx_s += 5
+                                    continue
+                            idx_s += 1
+                            continue
+                        if head in ("", "0", "24"):
+                            is_under = False
+                        elif head == "4":
+                            is_under = not (len(sub) > 1 and sub[1] == "0")
+                        idx_s += 1
+                i = m_sgr.end()
+                continue
+            m_osc = OSC8_RE.match(raw, i)
+            if m_osc:
+                cur_osc = m_osc.group(1)
+                i = m_osc.end()
+                continue
+            m_other = OTHER_ESC_RE.match(raw, i)
+            if m_other:
+                i = m_other.end()
+                continue
+            plain_chunks.append(raw[i])
+            under_flags.append(is_under)
+            osc_urls.append(cur_osc)
+            i += 1
+            continue
+        next_esc = raw.find("\x1b", i)
+        if next_esc == -1:
+            next_esc = n
+        seg = raw[i:next_esc]
+        seg_len = next_esc - i
+        plain_chunks.append(seg)
+        under_flags.extend([is_under] * seg_len)
+        osc_urls.extend([cur_osc] * seg_len)
+        i = next_esc
+
+    return ParsedLine("".join(plain_chunks), under_flags, osc_urls)
+
+
+def char_display_width(ch: str) -> int:
+    if not ch or ord(ch) < 32 or ord(ch) == 0x7F:
+        return 0
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def col_to_char_idx(line: str, target_col: int) -> int:
+    col = 0
+    for i, ch in enumerate(line):
+        w = char_display_width(ch)
+        if col + w > target_col:
+            return i
+        col += w
+    return max(0, len(line) - 1)
+
+
+def line_display_width(line: str) -> int:
+    return sum(char_display_width(ch) for ch in line)
+
+
+def is_link_char(ch: str) -> bool:
+    if not ch or ch in STOP_CHARS or ch in BOX_CHARS or ch in ("•", "◦", "▪"):
+        return False
+    code = ord(ch)
+    if 0x21 <= code <= 0x7E:
+        return True
+    if code <= 0x7E:
+        return False
+    return unicodedata.category(ch)[0] in ("L", "M", "N")
+
+
+def content_bounds(plain: str) -> tuple[int, int, int]:
+    """Return (left_idx, right_idx, right_display_width) after stripping outer box borders, bullets, and spaces."""
+    s = plain.rstrip(" ")
+    left = 0
+    while left < len(s) and (s[left] in (" ", "•", "◦", "▪") or s[left] in BOX_CHARS):
+        left += 1
+    right = len(s)
+    while right > left and (s[right - 1] == " " or s[right - 1] in BOX_CHARS):
+        right -= 1
+    return left, right, line_display_width(s[:right])
+
+
+def strip_tui_frame(line: str) -> tuple[str, int, int]:
+    left, right, rwidth = content_bounds(line)
+    return line[left:right], left, rwidth
+
+
+def extract_token_at(line: str, idx: int) -> tuple[str, int, int]:
+    if not line:
+        return "", 0, 0
+    idx = max(0, min(idx, len(line) - 1))
+    if not is_link_char(line[idx]):
+        found = -1
+        for delta in (1, -1, 2, -2):
+            cand = idx + delta
+            if 0 <= cand < len(line) and is_link_char(line[cand]):
+                found = cand
+                break
+        if found == -1:
+            return "", idx, idx
+        idx = found
+
+    start = idx
+    while start > 0 and is_link_char(line[start - 1]):
+        start -= 1
+    end = idx + 1
+    while end < len(line) and is_link_char(line[end]):
+        end += 1
+    return line[start:end], start, end
+
+
+def extract_underlined_span_at(pline: ParsedLine, idx: int) -> tuple[str, int, int] | None:
+    s = pline.plain
+    u = pline.underlined
+    if not s:
+        return None
+    idx = max(0, min(idx, len(s) - 1))
+    if not (u[idx] and is_link_char(s[idx])):
+        found = -1
+        for delta in (1, -1, 2, -2):
+            cand = idx + delta
+            if 0 <= cand < len(s) and u[cand] and is_link_char(s[cand]):
+                found = cand
+                break
+        if found == -1:
+            return None
+        idx = found
+
+    start = idx
+    while start > 0 and u[start - 1] and is_link_char(s[start - 1]):
+        start -= 1
+    end = idx + 1
+    while end < len(s) and u[end] and is_link_char(s[end]):
+        end += 1
+    return s[start:end], start, end
+
+
+def stitch_underlined_across_lines_with_end(
+    plines: list[ParsedLine], center_idx: int, char_idx: int
+) -> tuple[str, int, int] | None:
+    cur_span = extract_underlined_span_at(plines[center_idx], char_idx)
+    if not cur_span:
+        return None
+    tok, u_start, u_end = cur_span
+    left_c, right_c, _ = content_bounds(plines[center_idx].plain)
+
+    up_parts: list[str] = []
+    can_go_up = u_start <= left_c and not tok.startswith(("http://", "https://", "file://"))
+    r = center_idx - 1
+    while can_go_up and r >= max(0, center_idx - MAX_WRAP_LINES):
+        pl = plines[r]
+        left_p, right_p, _ = content_bounds(pl.plain)
+        if right_p <= left_p or not (pl.underlined[right_p - 1] and is_link_char(pl.plain[right_p - 1])):
+            break
+        p_start = right_p - 1
+        while p_start > left_p and pl.underlined[p_start - 1] and is_link_char(pl.plain[p_start - 1]):
+            p_start -= 1
+        seg = pl.plain[p_start:right_p]
+        up_parts.append(seg)
+        # Stop upward walk if this segment started mid-line or already holds the URL scheme
+        if p_start > left_p or seg.startswith(("http://", "https://", "file://")):
+            break
+        r -= 1
+    up_parts.reverse()
+
+    down_parts: list[str] = []
+    end_line_idx = center_idx
+    end_char_idx = u_end
+    can_go_down = u_end >= right_c and right_c > left_c
+    r = center_idx + 1
+    while can_go_down and r <= min(len(plines) - 1, center_idx + MAX_WRAP_LINES):
+        pl = plines[r]
+        raw_lstrip = pl.plain.lstrip(" ")
+        if raw_lstrip.startswith(("- ", "* ", "• ", "+ ")):
+            break
+        left_n, right_n, _ = content_bounds(pl.plain)
+        if right_n <= left_n or not (pl.underlined[left_n] and is_link_char(pl.plain[left_n])):
+            break
+        n_end = left_n + 1
+        while n_end < right_n and pl.underlined[n_end] and is_link_char(pl.plain[n_end]):
+            n_end += 1
+        seg = pl.plain[left_n:n_end]
+        if seg.startswith(("http://", "https://", "file://")):
+            break
+        down_parts.append(seg)
+        end_line_idx = r
+        end_char_idx = n_end
+        # If the underlined span ended before the end of the line (e.g. `docx（PDF 链接：...`), stop here!
+        if n_end < right_n:
+            break
+        r += 1
+
+    return "".join(up_parts) + tok + "".join(down_parts), end_line_idx, end_char_idx
+
+
+def stitch_underlined_across_lines(plines: list[ParsedLine], center_idx: int, char_idx: int) -> str | None:
+    res = stitch_underlined_across_lines_with_end(plines, center_idx, char_idx)
+    return res[0] if res else None
+
+
+def leading_token(core: str) -> str:
+    end = 0
+    while end < len(core) and is_link_char(core[end]):
+        end += 1
+    return core[:end]
+
+
+def trailing_token(core: str) -> str:
+    start = len(core)
+    while start > 0 and is_link_char(core[start - 1]):
+        start -= 1
+    return core[start:]
+
+
+CJK_PUNCT_SET = set(CJK_PUNCT)
+
+
+def clean_url_tail(url: str) -> str:
+    for idx, ch in enumerate(url):
+        if ch in CJK_PUNCT_SET:
+            url = url[:idx]
+            break
+    while url and url[-1] in TRAILING_STRIP:
+        if url[-1] == ")" and url.count("(") >= url.count(")"):
+            break
+        if url[-1] == "]" and url.count("[") >= url.count("]"):
+            break
+        url = url[:-1]
+    return url
+
+
+def _strip_outer_delimiters(raw: str) -> str:
+    s = raw.strip()
+    md_match = re.search(r"\]\(((?:[^()\s]|\([^()\s]*\))+)\)", s)
+    if md_match:
+        s = md_match.group(1).strip()
+    s = s.strip(STRIP_WRAP_NON_PAREN).strip()
+    while s.startswith("("):
+        s = s[1:]
+        if s.endswith(")") and s.count(")") > s.count("("):
+            s = s[:-1]
+    while s.endswith(")") and s.count(")") > s.count("("):
+        s = s[:-1]
+    return s.strip(STRIP_WRAP_NON_PAREN).strip()
+
+
+def _resolve_single_file_candidate(s: str, bases: list[Path]) -> tuple[Path, int | None, int | None] | None:
+    if not s:
+        return None
+
+    line_no: int | None = None
+    col_no: int | None = None
+
+    if s.startswith("file://"):
+        parsed = urlparse(s)
+        frag = parsed.fragment or ""
+        m_frag = re.match(r"^L(\d+)(?:C(\d+))?", frag, re.IGNORECASE)
+        if m_frag:
+            line_no = int(m_frag.group(1))
+            if m_frag.group(2):
+                col_no = int(m_frag.group(2))
+        s = unquote(parsed.path or "")
+
+    m_hash = re.search(r"#L(\d+)(?:C(\d+))?(?:-L?\d+)?$", s, re.IGNORECASE)
+    if m_hash:
+        line_no = line_no or int(m_hash.group(1))
+        if m_hash.group(2) and col_no is None:
+            col_no = int(m_hash.group(2))
+        s = s[: m_hash.start()]
+
+    # Strip trailing colons (e.g. `app.py:42:10:` or `file.ts(42,10):` from grep/ruff/tsc)
+    s = re.sub(r":+$", "", s)
+
+    # Extract tsc/MSBuild `file.ts(42,10)` or `file.ts(42)` BEFORE stripping parentheses
+    m_tsc = re.search(r"\((\d+)(?:,(\d+))?\)$", s)
+    if m_tsc:
+        line_no = line_no or int(m_tsc.group(1))
+        if m_tsc.group(2) and col_no is None:
+            col_no = int(m_tsc.group(2))
+        s = s[: m_tsc.start()]
+
+    m_colon = re.search(r":(\d+)(?:-\d+|\:(\d+))?$", s)
+    if m_colon:
+        line_no = line_no or int(m_colon.group(1))
+        if m_colon.group(2) and col_no is None:
+            col_no = int(m_colon.group(2))
+        s = s[: m_colon.start()]
+
+    if not s or s.startswith(("http://", "https://")):
+        return None
+
+    def _try_resolve(path_str: str) -> Path | None:
+        candidates: list[Path] = []
+        if path_str.startswith("~/"):
+            candidates.append(Path.home() / path_str[2:])
+        elif path_str.startswith("/"):
+            candidates.append(Path(path_str))
+        else:
+            for b in bases:
+                candidates.append(b / path_str)
+        for c in candidates:
+            try:
+                if c.is_file():
+                    return c.resolve()
+            except OSError:
+                continue
+        return None
+
+    found = _try_resolve(s)
+    if found is not None:
+        return found, line_no, col_no
+
+    # Fallback for `git diff` `a/` and `b/` prefixes ONLY when literal `a/...` or `b/...` does not exist
+    if len(s) > 2 and s.startswith(("a/", "b/")):
+        found_ab = _try_resolve(s[2:])
+        if found_ab is not None:
+            return found_ab, line_no, col_no
+
+    # Fallback for pytest nodeids (`tests/foo.py::test_bar` / `tests/foo.py::Class::test_bar`)
+    if "::" in s:
+        node_path = s.split("::", 1)[0]
+        if node_path:
+            found_node = _try_resolve(node_path)
+            if found_node is not None:
+                return found_node, line_no, col_no
+            if len(node_path) > 2 and node_path.startswith(("a/", "b/")):
+                found_node_ab = _try_resolve(node_path[2:])
+                if found_node_ab is not None:
+                    return found_node_ab, line_no, col_no
+
+    return None
+
+
+def parse_file_candidate(raw: str, bases: list[Path]) -> tuple[Path, int | None, int | None] | None:
+    s = _strip_outer_delimiters(raw)
+    if not s:
+        return None
+
+    m_tb = PY_TB_RE.match(s)
+    if m_tb:
+        tb_res = _resolve_single_file_candidate(m_tb.group(2).strip(), bases)
+        if tb_res:
+            return tb_res[0], tb_res[1] or int(m_tb.group(3)), tb_res[2]
+
+    exact = _resolve_single_file_candidate(s, bases)
+    if exact:
+        return exact
+
+    trimmed = s
+    while trimmed and trimmed[-1] in TRIM_TRAIL:
+        trimmed = trimmed[:-1]
+    trimmed = _strip_outer_delimiters(trimmed)
+    if trimmed and trimmed != s:
+        m_tb2 = PY_TB_RE.match(trimmed)
+        if m_tb2:
+            tb_res2 = _resolve_single_file_candidate(m_tb2.group(2).strip(), bases)
+            if tb_res2:
+                return tb_res2[0], tb_res2[1] or int(m_tb2.group(3)), tb_res2[2]
+        return _resolve_single_file_candidate(trimmed, bases)
+    return None
+
+
+def line_likely_wraps(right_width: int, pane_width: int, end_tok: str, accum_has_scheme: bool = False) -> bool:
+    if not end_tok:
+        return False
+    if right_width >= max(16, pane_width - 14):
+        return True
+    if end_tok[-1] in "/-_=&?#:~.%":
+        return True
+    if accum_has_scheme or end_tok.startswith(("http://", "https://", "file://", "/", "~/")):
+        return True
+    return False
+
+
+def _trailing_traceback_line(plines: list[ParsedLine], end_line_idx: int, end_char_idx: int) -> int | None:
+    if not (0 <= end_line_idx < len(plines)):
+        return None
+    tail = plines[end_line_idx].plain[end_char_idx:]
+    if end_line_idx + 1 < len(plines):
+        tail_next = plines[end_line_idx + 1].plain.lstrip(" ")
+        tail = tail + " " + tail_next
+    m_tb = re.match(r'^["\']?\s*,\s*line\s+(\d+)\b', tail)
+    if m_tb:
+        return int(m_tb.group(1))
+    return None
+
+
+def resolve_target_from_window(
+    raw_lines: list[str],
+    center_idx: int,
+    mouse_col: int,
+    pane_width: int,
+    bases: list[Path],
+    *,
+    preparsed: list[ParsedLine] | None = None,
+) -> tuple[str, str, int | None, int | None] | None:
+    if preparsed is not None:
+        plines = preparsed
+    else:
+        plines = [parse_ansi_line(ln) for ln in raw_lines]
+    if not plines or not (0 <= center_idx < len(plines)):
+        return None
+
+    center_pl = plines[center_idx]
+    center_line = center_pl.plain
+    if not center_line:
+        return None
+    char_idx = col_to_char_idx(center_line, mouse_col)
+
+    # 0. Check inline OSC 8 URL if present at click position
+    if 0 <= char_idx < len(center_pl.osc8) and center_pl.osc8[char_idx]:
+        osc_u = center_pl.osc8[char_idx]
+        if osc_u.lower().startswith(("http://", "https://")):
+            return ("url", clean_url_tail(osc_u), None, None)
+        fc = parse_file_candidate(osc_u, bases)
+        if fc:
+            return ("file", str(fc[0]), fc[1], fc[2])
+
+    stitched_candidates: list[tuple[str, int, int]] = []
+    seen_cands: set[str] = set()
+
+    # 1. Primary path: ANSI SGR underline stitching (exact token boundaries even across 25+ wrapped lines)
+    under_res = stitch_underlined_across_lines_with_end(plines, center_idx, char_idx)
+    if under_res:
+        under_str, u_end_line, u_end_char = under_res
+        stitched_candidates.append((under_str, u_end_line, u_end_char))
+        seen_cands.add(under_str)
+
+    # 2. Fallback path: unstyled plain-text token stitching across up to MAX_WRAP_LINES
+    tok, tok_start, tok_end = extract_token_at(center_line, char_idx)
+    if tok:
+        core_c, left_c, rwidth_c = strip_tui_frame(center_line)
+        starts_at_left = tok_start <= left_c
+        ends_at_right = tok_end >= left_c + len(core_c)
+
+        up_parts: list[str] = []
+        up_rwidths: list[int] = []
+        cur_starts_left = starts_at_left and not tok.startswith(("http://", "https://", "file://"))
+        child_head = tok
+        child_is_partial = len(tok) < len(core_c)
+        r = center_idx - 1
+        while cur_starts_left and r >= max(0, center_idx - MAX_WRAP_LINES):
+            plain_prev = plines[r].plain
+            prev_has_right_box = (
+                any(ch in BOX_CHARS for ch in plain_prev.rstrip(" ")[-1:]) if plain_prev.rstrip(" ") else False
+            )
+            core_prev, _left_prev, rwidth_prev = strip_tui_frame(plain_prev)
+            prev_tail = trailing_token(core_prev)
+            if not prev_tail:
+                break
+            prev_is_partial = len(prev_tail) < len(core_prev)
+            slash_collision = prev_tail.endswith("/") and child_head.startswith("/")
+            wraps_up = (
+                not slash_collision
+                and (
+                    prev_has_right_box
+                    or rwidth_prev >= max(16, pane_width - 4)
+                    or (
+                        not prev_is_partial
+                        and prev_tail[-1] in "/-_=&?#:~.%"
+                        and (
+                            not child_is_partial
+                            or child_head[0] in "/?&#%._-="
+                            or "/" in child_head
+                            or "://" in prev_tail
+                            or prev_tail.lower() in ("http:", "https:", "file:")
+                        )
+                    )
+                    or (
+                        prev_is_partial
+                        and (
+                            (prev_tail.lower().endswith(("http:", "https:", "file:")) and child_head.startswith("//"))
+                            or (
+                                "://" in prev_tail
+                                and prev_tail[-1] in "/-_=&?#:~.%"
+                                and (
+                                    not child_is_partial
+                                    or child_head[0] in "?&#%._-="
+                                    or ("/" in child_head and not child_head.startswith("/"))
+                                )
+                            )
+                        )
+                    )
+                    or (not prev_is_partial and child_head[0] in "/?&#%._-=")
+                )
+            )
+            if not wraps_up:
+                break
+            up_parts.append(prev_tail)
+            up_rwidths.append(rwidth_prev)
+            child_head = prev_tail
+            child_is_partial = len(prev_tail) < len(core_prev)
+            if child_is_partial or prev_tail.startswith(("http://", "https://", "file://")):
+                break
+            r -= 1
+        up_parts.reverse()
+
+        accum = "".join(up_parts) + tok
+        has_scheme = any(s in accum for s in ("http://", "https://", "file://"))
+
+        down_parts: list[str] = []
+        down_ends: list[tuple[int, int]] = []
+        cur_rwidth = rwidth_c
+        max_wrap_rwidth = max([rwidth_c, *up_rwidths])
+        cur_end_tok = accum
+        cur_ends_right = ends_at_right and line_likely_wraps(cur_rwidth, pane_width, cur_end_tok, has_scheme)
+        r = center_idx + 1
+        while cur_ends_right and r <= min(len(plines) - 1, center_idx + MAX_WRAP_LINES):
+            plain_prev_line = plines[r - 1].plain
+            has_right_box = any(ch in BOX_CHARS for ch in plain_prev_line.rstrip(" ")[-1:]) if plain_prev_line.rstrip(" ") else False
+            plain_next = plines[r].plain
+            raw_lstrip = plain_next.lstrip(" ")
+            if raw_lstrip.startswith(("- ", "* ", "• ", "+ ")):
+                break
+            core_next, left_next, rwidth_next = strip_tui_frame(plain_next)
+            next_head = leading_token(core_next)
+            if not next_head or next_head.startswith(("http://", "https://", "file://")):
+                break
+            next_is_partial = len(next_head) < len(core_next)
+            near_right_edge = has_right_box or cur_rwidth >= max(16, pane_width - 4)
+            accum_has_url = has_scheme or ("https://" in (accum + "".join(down_parts))) or ("http://" in (accum + "".join(down_parts)))
+            if accum_has_url:
+                has_url_cont = (
+                    near_right_edge
+                    or next_head[0] in "/?&#%._-="
+                    or (not next_is_partial and any(ch in "/?&#%._-=" for ch in next_head))
+                )
+                if not has_url_cont:
+                    break
+            # Avoid gluing unrelated next-line token/prose onto a finished URL/path
+            if (
+                not has_right_box
+                and cur_end_tok[-1] not in "/-_=&?#:~.%"
+                and next_head[0] not in "/-_=&?#:~.%"
+                and (
+                    cur_rwidth + (1 if next_is_partial else 0) + line_display_width(next_head) <= pane_width - 4
+                    or cur_rwidth < max_wrap_rwidth - 1
+                    or (not up_rwidths and not down_parts and cur_rwidth < pane_width - 2)
+                )
+            ):
+                break
+            down_parts.append(next_head)
+            down_ends.append((r, left_next + len(next_head)))
+            if next_is_partial:
+                break
+            accum_now = accum + "".join(down_parts)
+            cur_rwidth = rwidth_next
+            if rwidth_next > max_wrap_rwidth:
+                max_wrap_rwidth = rwidth_next
+            cur_end_tok = next_head
+            cur_ends_right = line_likely_wraps(
+                rwidth_next,
+                pane_width,
+                next_head,
+                has_scheme or ("https://" in accum_now) or ("http://" in accum_now),
+            )
+            r += 1
+
+        for u_cnt in range(len(up_parts), -1, -1):
+            prefix = "".join(up_parts[len(up_parts) - u_cnt :])
+            for d_cnt in range(len(down_parts), -1, -1):
+                suffix = "".join(down_parts[:d_cnt])
+                cand = prefix + tok + suffix
+                if cand not in seen_cands:
+                    seen_cands.add(cand)
+                    if d_cnt > 0:
+                        e_line, e_char = down_ends[d_cnt - 1]
+                    else:
+                        e_line, e_char = center_idx, tok_end
+                    stitched_candidates.append((cand, e_line, e_char))
+
+    # Resolve URLs first
+    for cand, _e_line, _e_char in stitched_candidates:
+        m_md = re.search(r"\]\(((?:https?://|file://)(?:[^()\s]|\([^()\s]*\))+)\)", cand)
+        target_str = m_md.group(1) if m_md else cand
+        m_url = re.search(r"(https?://\S+)", target_str)
+        if m_url:
+            return ("url", clean_url_tail(m_url.group(1)), None, None)
+        stripped_cand = _strip_outer_delimiters(target_str)
+        if PROTO_REL_URL_RE.match(stripped_cand) and not parse_file_candidate(stripped_cand, bases):
+            return ("url", clean_url_tail("https:" + stripped_cand), None, None)
+        if "file://" in target_str:
+            m_f = re.search(r"(file://\S+)", target_str)
+            if m_f:
+                fc = parse_file_candidate(m_f.group(1), bases)
+                if fc:
+                    return ("file", str(fc[0]), fc[1], fc[2])
+
+    # Resolve existing files on disk
+    for cand, e_line, e_char in stitched_candidates:
+        fc = parse_file_candidate(cand, bases)
+        if not fc:
+            ascii_tail = re.sub(r"^[^\x00-\x7F]+", "", cand)
+            if ascii_tail and ascii_tail != cand:
+                fc = parse_file_candidate(ascii_tail, bases)
+        if fc:
+            res_path, line_no, col_no = fc
+            if line_no is None:
+                tb_line = _trailing_traceback_line(plines, e_line, e_char)
+                if tb_line is not None:
+                    line_no = tb_line
+            return ("file", str(res_path), line_no, col_no)
+
+    # Fallback: if user clicked on `File` keyword in a Python traceback (`File "...", line 42`), including 3+ line wraps
+    if tok == "File":
+        core_c_tb, left_c_tb, _ = strip_tui_frame(center_line)
+        first_end = max(tok_start, min(len(center_line), left_c_tb + len(core_c_tb)))
+        tb_parts = [center_line[tok_start:first_end]]
+        tb_end_r = min(len(plines) - 1, center_idx + MAX_WRAP_LINES)
+        for r_tb in range(center_idx + 1, tb_end_r + 1):
+            cur_tb = "".join(tb_parts)
+            m_tb = re.match(r'^File\s+(["\'])([^"\'\n]+)\1\s*,\s*line\s+(\d+)', cur_tb)
+            if m_tb:
+                fc = parse_file_candidate(m_tb.group(2), bases)
+                if fc:
+                    return ("file", str(fc[0]), fc[1] or int(m_tb.group(3)), fc[2])
+                break
+            plain_r = plines[r_tb].plain
+            if not plain_r.strip():
+                break
+            raw_lstrip = plain_r.lstrip(" ")
+            if raw_lstrip.startswith(("- ", "* ", "• ", "+ ", "File ")):
+                break
+            core_r, _lr, _rw = strip_tui_frame(plain_r)
+            if not core_r:
+                break
+            has_closed_quote = bool(re.match(r'^File\s+(["\'])[^"\'\n]+\1', cur_tb))
+            if has_closed_quote and not cur_tb.endswith((" ", "\t")) and not core_r.startswith(","):
+                tb_parts.append(" " + core_r)
+            else:
+                tb_parts.append(core_r)
+        cur_tb = "".join(tb_parts)
+        m_tb = re.match(r'^File\s+(["\'])([^"\'\n]+)\1\s*,\s*line\s+(\d+)', cur_tb)
+        if m_tb:
+            fc = parse_file_candidate(m_tb.group(2), bases)
+            if fc:
+                return ("file", str(fc[0]), fc[1] or int(m_tb.group(3)), fc[2])
+
+    return None
+
+
+def _strip_iterm_clicked_split(frag: str, prefix: str, suffix: str) -> tuple[str, str]:
+    if not frag or (not prefix and not suffix):
+        return prefix, suffix
+    n = len(frag)
+    # 1. Exact interior cursor split (both head in prefix and tail in suffix non-empty)
+    for k in range(n - 1, 0, -1):
+        head = frag[:k]
+        tail = frag[k:]
+        if prefix.endswith(head) and suffix.startswith(tail):
+            return prefix[: len(prefix) - k], suffix[len(tail) :]
+    # 2. Boundary split (k == n or k == 0)
+    for k in (n, 0):
+        head = frag[:k]
+        tail = frag[k:]
+        if (not head or prefix.endswith(head)) and (not tail or suffix.startswith(tail)):
+            left_boundary_ok = (
+                (len(prefix) == k)
+                or (k == 0)
+                or (not is_link_char(prefix[-k - 1]))
+                or (prefix[-k - 1] in "/-_=&?#:~.%")
+            )
+            right_boundary_ok = (
+                (len(suffix) == len(tail))
+                or (len(tail) == 0)
+                or (not is_link_char(suffix[len(tail)]))
+                or (suffix[len(tail)] in "/-_=&?#:~.%")
+            )
+            if left_boundary_ok and right_boundary_ok and (head or tail):
+                new_prefix = prefix[: len(prefix) - k] if k else prefix
+                new_suffix = suffix[len(tail) :] if tail else suffix
+                return new_prefix, new_suffix
+    return prefix, suffix
+
+
+def _build_bases(cwd_arg: str) -> list[Path]:
+    cwd = Path(cwd_arg).expanduser()
+    return [cwd] if cwd.is_absolute() and cwd.is_dir() else []
+
+
+def _resolve_from_semantic_context(
+    raw_spec: str,
+    prefix: str,
+    suffix: str,
+    bases: list[Path],
+) -> tuple[str, str, int | None, int | None] | None:
+    if not raw_spec or (not prefix and not suffix):
+        return None
+    frag = raw_spec.strip()
+    if not frag:
+        return None
+    eff_prefix, eff_suffix = _strip_iterm_clicked_split(frag, prefix, suffix)
+    norm_prefix = eff_prefix.replace("\r\n", "\n").replace("\r", "\n")
+    norm_suffix = eff_suffix.replace("\r\n", "\n").replace("\r", "\n")
+    combined = norm_prefix + frag + norm_suffix
+    raw_lines = combined.split("\n")
+    prefix_lines = norm_prefix.split("\n")
+    center_idx = len(prefix_lines) - 1
+    if not (0 <= center_idx < len(raw_lines)):
+        return None
+    col_in_line = line_display_width(prefix_lines[-1])
+    local_slice = raw_lines[max(0, center_idx - 4) : min(len(raw_lines), center_idx + 5)]
+    content_widths = [
+        line_display_width(ln.rstrip(" "))
+        for ln in local_slice
+        if any(ch not in BOX_CHARS and ch != " " for ch in ln)
+    ]
+    est_width = max(32, max(content_widths, default=80))
+    return resolve_target_from_window(raw_lines, center_idx, col_in_line, est_width, bases)
+
+
+def resolve(req: dict) -> int:
+    target = req.get("target", "").strip()
+    if not target or any(c in target for c in "\r\n\0\t"):
+        return 1
+    bases = _build_bases(req.get("cwd", ""))
+    prefix, suffix = req.get("prefix", ""), req.get("suffix", "")
+    result = parse_file_candidate(target, bases)
+    if not result:
+        hit = _resolve_from_semantic_context(target, prefix, suffix, bases)
+        if hit and hit[0] == "file":
+            result = (Path(hit[1]), hit[2], hit[3])
+    if not result:
+        print("unresolved file path:", file=sys.stderr)
+        return 1
+    path, line, col = result
+    if any(c in str(path) for c in "\r\n\t"):
+        return 1
+    if req.get("dry_run"):
+        print(f"file\t{path}\t{line or ''}\t{col or ''}")
+    else:
+        print("remote-file-json\t" + json.dumps({"v": 1, "path": str(path), "line": line, "col": col}))
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--resolve-request-stdin"]:
+        sys.exit(2)
+    try:
+        raw = sys.stdin.buffer.read(32769)
+        if len(raw) > 32768:
+            sys.exit(1)
+        sys.exit(resolve(json.loads(raw)))
+    except (ValueError, OSError, AttributeError, TypeError):
+        sys.exit(1)

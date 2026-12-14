@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""Clean iTerm2 `tmux -CC` SSH wrapper for macOS -> remote iTermKit.
+
+Prevents client-side iTerm2 hangs, false disconnects, and error popups on lossy Wi-Fi / sleep:
+1. Redirects OpenSSH stderr (`Broken pipe`, `Timeout`) to `~/.cache/itermkit/tmux-cc.log`
+   instead of the PTY so `TmuxGateway` never raises `UnrecognizedCommand`.
+2. Decouples `ssh` stdout reads from iTerm2 PTY (`fd 1`) writes via a single ordered background
+   writer thread (`16 MiB` bounded queue, without setting `O_NONBLOCK` on the shared PTY open file
+   description). All payload AND teardown frames flow strictly in order through this single writer,
+   and permanent PTY write errors (`EIO`/`EPIPE`) terminate `ssh` promptly.
+3. Uses dedicated `-o ControlMaster=no -o ControlPath=none -o Compression=yes` and resilient
+   keepalives (`ServerAliveInterval=20`, `ServerAliveCountMax=6`) so 15-30s Wi-Fi TCP RTO
+   backoffs recover seamlessly instead of dropping the session.
+4. Tracks `tmux -CC` DCS control framing (`\\x1bP1000p` ... `%exit` ... `\\x1b\\\\`) on stdout:
+   - Pre-handshake SSH failures surface stderr and return non-zero without fake `%exit`.
+   - Abrupt mid-session disconnects emit missing `%exit\\r\\n\\x1b\\\\\\x1b[?2004l` and exit 0.
+   - Sessions that already emitted `%exit` only close any missing ST / bracketed-paste state.
+5. Resolves healthy macOS `com.apple.launchd.*/Listeners` `SSH_AUTH_SOCK` before `~/.ssh/agent/*`
+   within a bounded 3.5s total budget so hung agent sockets never stall startup.
+"""
+from __future__ import annotations
+
+import datetime
+import errno
+import fcntl
+import glob
+import hashlib
+import os
+import queue
+import re
+import select
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$")
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,255}$")
+EXIT_LINE_RE = re.compile(rb"(?:^|[\r\n])%exit(?: [\t\x20-\x7e]*)?(?:\r?\n|$)")
+BEGIN_LINE_RE = re.compile(rb"(?:^|[\r\n])%begin \d+ \d+ \d+\r?\n")
+MAX_LOG_BYTES = 1024 * 1024
+MAX_STDERR_CAPTURE = 64 * 1024
+OUT_QUEUE_MAX_CHUNKS = 1024  # ~16 MiB at 16 KiB chunks
+NO_PROGRESS_ABORT_SEC = 15.0
+CACHE_DIR = os.path.expanduser("~/.cache/itermkit")
+
+
+def _resolve_default_ssh_host() -> str:
+    env_h = (os.environ.get("ITERMKIT_SSH_HOST") or "").strip()
+    if env_h:
+        return env_h
+    cfg = os.path.expanduser("~/.config/itermkit/ssh-host")
+    try:
+        if os.path.isfile(cfg):
+            with open(cfg, "r", encoding="utf-8") as fh:
+                val = fh.read().strip()
+            if val:
+                return val
+    except OSError:
+        pass
+    return ""
+
+
+def _ensure_private_dir(path: str) -> bool:
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            return False
+    return True
+
+
+def _probe_auth_sock(sock_path: str, uid: int, timeout_s: float) -> int:
+    """Return 2 if agent has loaded keys (rc=0), 1 if agent is alive with 0 keys (rc=1), 0 if dead."""
+    if not sock_path or timeout_s <= 0:
+        return 0
+    try:
+        st = os.stat(sock_path)
+    except OSError:
+        return 0
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+        return 0
+    env = dict(os.environ, SSH_AUTH_SOCK=sock_path)
+    try:
+        res = subprocess.run(
+            ["ssh-add", "-l"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=min(2.0, max(0.1, timeout_s)),
+        )
+        if res.returncode == 0:
+            return 2
+        if res.returncode == 1:
+            return 1
+        return 0
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+
+
+def ensure_ssh_auth_sock() -> None:
+    deadline = time.monotonic() + 3.5
+    uid = os.getuid()
+    cur = os.environ.get("SSH_AUTH_SOCK", "")
+    ssh_agent_prefix = os.path.expanduser("~/.ssh/agent/")
+
+    fallback_alive = ""
+    if cur and not cur.startswith(ssh_agent_prefix):
+        sc = _probe_auth_sock(cur, uid, deadline - time.monotonic())
+        if sc == 2:
+            return
+        if sc == 1:
+            fallback_alive = cur
+
+    candidates: list[str] = []
+    rem = deadline - time.monotonic()
+    if rem > 0.1 and sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["/bin/launchctl", "getenv", "SSH_AUTH_SOCK"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=min(1.5, rem),
+            )
+            val = res.stdout.strip()
+            if val and not val.startswith(ssh_agent_prefix):
+                candidates.append(val)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    for pattern in (
+        "/private/var/run/com.apple.launchd.*/Listeners",
+        "/private/tmp/com.apple.launchd.*/Listeners",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+
+    if cur:
+        candidates.append(cur)
+    candidates.extend(sorted(glob.glob(os.path.expanduser("~/.ssh/agent/s.*"))))
+
+    seen: set[str] = set()
+    for sock in candidates:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        if sock in seen:
+            continue
+        seen.add(sock)
+        sc = _probe_auth_sock(sock, uid, rem)
+        if sc == 2:
+            os.environ["SSH_AUTH_SOCK"] = sock
+            return
+        if sc == 1 and not fallback_alive:
+            fallback_alive = sock
+    if fallback_alive:
+        os.environ["SSH_AUTH_SOCK"] = fallback_alive
+
+
+def _append_bounded_log(log_path_override: str, msg: str) -> None:
+    lock_fd = -1
+    try:
+        if log_path_override:
+            log_path = os.path.abspath(os.path.expanduser(log_path_override))
+            log_dir = os.path.dirname(log_path)
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+        else:
+            log_dir = CACHE_DIR
+            if not _ensure_private_dir(log_dir):
+                return
+            log_path = os.path.join(log_dir, "tmux-cc.log")
+
+        lock_path = f"{log_path}.lock"
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(lock_path, flags, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        payload = msg.encode("utf-8", "replace")
+        if len(payload) > MAX_LOG_BYTES:
+            payload = payload[-MAX_LOG_BYTES:]
+        try:
+            st = os.lstat(log_path)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                return
+            if st.st_size >= MAX_LOG_BYTES or st.st_size + len(payload) > MAX_LOG_BYTES:
+                os.replace(log_path, log_path + ".1")
+        except FileNotFoundError:
+            pass
+        out_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        out_fd = os.open(log_path, out_flags, 0o600)
+        try:
+            os.write(out_fd, payload)
+        finally:
+            os.close(out_fd)
+    except OSError:
+        pass
+    finally:
+        if lock_fd >= 0:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
+def _write_stderr_fd(data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            n = os.write(2, view[written:])
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+        if n <= 0:
+            break
+        written += n
+
+
+def parse_args(argv: list[str], default_host: str = "") -> tuple[str, str]:
+    ssh_host = default_host or _resolve_default_ssh_host()
+    session_name = "0"
+    pos: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--ssh-host" and i + 1 < len(argv):
+            ssh_host = argv[i + 1].strip() or ssh_host
+            i += 2
+            continue
+        if arg.startswith("--ssh-host="):
+            ssh_host = arg.split("=", 1)[1].strip() or ssh_host
+            i += 1
+            continue
+        if arg == "--":
+            pos.extend(argv[i + 1 :])
+            break
+        if arg.startswith("-"):
+            raise ValueError(f"Unknown option: {arg}")
+        pos.append(arg)
+        i += 1
+
+    if len(pos) > 1:
+        raise ValueError("Usage: itermkit-tmux-cc [--ssh-host <host>] [session_name]")
+    if len(pos) == 1:
+        session_name = pos[0].strip()
+    if not ssh_host or ssh_host.startswith("-") or not SSH_HOST_RE.fullmatch(ssh_host):
+        raise ValueError(f"Invalid SSH host: {ssh_host!r}")
+    if not SESSION_NAME_RE.fullmatch(session_name):
+        raise ValueError(f"Invalid tmux session name: {session_name!r}")
+    return ssh_host, session_name
+
+
+def main(*, default_host: str = "", system_tmux: bool = False,
+         cache_dir: str = "", log_override: str = "") -> int:
+    global CACHE_DIR
+    if cache_dir:
+        CACHE_DIR = cache_dir
+    try:
+        ssh_host, session_name = parse_args(sys.argv[1:], default_host)
+    except ValueError as exc:
+        sys.stderr.write(f"itermkit-tmux-cc: {exc}\n")
+        return 2
+
+    # A second gateway to the same session is rejected by iTerm2. The OS
+    # releases this lock on process exit, even after an unclean disconnect.
+    if not _ensure_private_dir(CACHE_DIR):
+        sys.stderr.write("Cannot secure the iTerm2 gateway cache.\n")
+        return 1
+    key = hashlib.sha256(f"{ssh_host}\0{session_name}".encode()).hexdigest()[:24]
+    lock = os.path.join(CACHE_DIR, f"gateway-{key}.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _append_bounded_log(log_override, f"[{ts}] reason=locked\n")
+            sys.stderr.write("该会话已在本机打开。要加一列请在原窗口按 ⌘D，"
+                             "新标签页选 Shell → tmux → New Tmux Tab。"
+                             "换连接请先 Detach，若刚切网请等旧连接退出。\n")
+            return 1
+        ensure_ssh_auth_sock()
+        return _connect(ssh_host, session_name, system_tmux, log_override)
+    finally:
+        os.close(fd)
+
+
+def _reason(err: str) -> str:
+    for fragment, label in (("reset by peer", "reset"), ("timed out", "timeout"),
+                            ("assign requested address", "address"), ("network is unreachable", "offline"),
+                            ("no route to host", "route"), ("could not resolve hostname", "dns"),
+                            ("host key verification failed", "hostkey"), ("not responding", "keepalive"), ("permission denied", "auth"),
+                            ("broken pipe", "pipe"), ("connection to ", "closed")):
+        if fragment in err.lower():
+            return label
+    return "other" if err else "none"
+
+
+def _connect(ssh_host: str, session_name: str, system_tmux: bool, log_override: str) -> int:
+    ssh_bin = os.environ.get("ITERMKIT_SSH_BIN", "ssh")
+    # Compatibility mode only for a preconfigured system server.
+    remote = "tmux" if system_tmux else '"$HOME/.local/lib/itermkit/itermkit-session"'
+    remote_tmux_cmd = f"{remote} -u -CC new-session -A -s {shlex.quote(session_name)}"
+    ssh_cmd = [
+        ssh_bin,
+        "-tt",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "ForwardAgent=no",
+        "-o", "EscapeChar=none",
+        "-o", "ConnectTimeout=6",
+        "-o", "ConnectionAttempts=3",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "Compression=yes",
+        "-o", "LogLevel=INFO",
+        "-o", "ServerAliveInterval=20",
+        "-o", "ServerAliveCountMax=6",
+        "-o", "TCPKeepAlive=yes",
+        "--",
+        ssh_host,
+        remote_tmux_cmd,
+    ]
+
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    os.set_blocking(out_r, False)
+    os.set_blocking(err_r, False)
+
+    out_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=OUT_QUEUE_MAX_CHUNKS)
+    cancel_writer = threading.Event()
+    pty_write_failed = threading.Event()
+    pty_write_err = ""
+    last_progress_lock = threading.Lock()
+    last_write_progress_ts = time.monotonic()
+    pending_bytes = 0
+
+    def _touch_progress() -> None:
+        nonlocal last_write_progress_ts
+        with last_progress_lock:
+            last_write_progress_ts = time.monotonic()
+
+    def _account(n: int) -> None:
+        # An idle connection may be silent for hours. Arm the write timer
+        # on the first queued byte and include bytes held by the writer.
+        nonlocal pending_bytes, last_write_progress_ts
+        with last_progress_lock:
+            if pending_bytes == 0 or n < 0:
+                last_write_progress_ts = time.monotonic()
+            pending_bytes += n
+
+    def _seconds_since_progress() -> float:
+        with last_progress_lock:
+            return time.monotonic() - last_write_progress_ts
+
+    def _pty_writer_loop() -> None:
+        nonlocal pty_write_err
+        while not cancel_writer.is_set():
+            try:
+                item = out_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is None:
+                return
+            view = memoryview(item)
+            written = 0
+            while written < len(view) and not cancel_writer.is_set():
+                try:
+                    n = os.write(1, view[written:])
+                except InterruptedError:
+                    continue
+                except BlockingIOError:
+                    try:
+                        select.select([], [1], [], 0.1)
+                    except OSError:
+                        pass
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        try:
+                            select.select([], [1], [], 0.1)
+                        except OSError:
+                            pass
+                        continue
+                    pty_write_err = f"errno={exc.errno} ({exc.strerror})"
+                    pty_write_failed.set()
+                    return
+                if n <= 0:
+                    pty_write_err = "short_zero_write"
+                    pty_write_failed.set()
+                    return
+                written += n
+                _account(-n)
+
+    writer_thread = threading.Thread(target=_pty_writer_loop, name="itermkit-pty-writer", daemon=True)
+    writer_thread.start()
+
+    proc: subprocess.Popen[bytes] | None = None
+    local_signal = 0
+    stopped_at = None
+    entered_control = False
+    saw_exit = False
+    saw_st_after_exit = False
+    at_line_start = True
+    rolling_tail = b""
+    err_buf = bytearray()
+    incomplete_delivery = False
+
+    def _enqueue_ordered(data: bytes) -> bool:
+        _account(len(data))
+        while not pty_write_failed.is_set() and not cancel_writer.is_set():
+            try:
+                out_queue.put(data, timeout=0.1)
+                return True
+            except queue.Full:
+                if _seconds_since_progress() >= NO_PROGRESS_ABORT_SEC:
+                    cancel_writer.set()
+                    return False
+        return False
+
+    def _inspect_and_enqueue_stdout(chunk: bytes) -> bool:
+        nonlocal entered_control, saw_exit, saw_st_after_exit, at_line_start, rolling_tail, incomplete_delivery
+        if not chunk:
+            return True
+        at_line_start = chunk[-1] in (0x0A, 0x0D)
+        window = rolling_tail + chunk
+        if not entered_control:
+            if b"\x1bP1000p" in window or BEGIN_LINE_RE.search(window):
+                entered_control = True
+        if entered_control:
+            m_exit = None
+            for m in EXIT_LINE_RE.finditer(window):
+                m_exit = m
+            if m_exit is not None:
+                saw_exit = True
+                after_exit = window[m_exit.end() :]
+                if b"\x1b\\" in after_exit:
+                    saw_st_after_exit = True
+            elif saw_exit and b"\x1b\\" in window:
+                saw_st_after_exit = True
+        rolling_tail = window[-128:]
+        if not _enqueue_ordered(chunk):
+            incomplete_delivery = True
+            return False
+        return True
+
+    def _drain_fd_once(fd: int, is_stdout: bool) -> tuple[bool, bool]:
+        """Return (still_open, had_eagain_with_space)."""
+        while True:
+            if is_stdout and out_queue.full() and not pty_write_failed.is_set():
+                return True, False
+            try:
+                chunk = os.read(fd, 16384)
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                return True, True
+            except OSError:
+                return False, True
+            if not chunk:
+                return False, True
+            if is_stdout:
+                if not _inspect_and_enqueue_stdout(chunk):
+                    return False, True
+            else:
+                if len(err_buf) < MAX_STDERR_CAPTURE:
+                    take = min(len(chunk), MAX_STDERR_CAPTURE - len(err_buf))
+                    err_buf.extend(chunk[:take])
+
+    try:
+        try:
+            proc = subprocess.Popen(
+                ssh_cmd,
+                stdin=0,
+                stdout=out_w,
+                stderr=err_w,
+                close_fds=True,
+            )
+        finally:
+            os.close(out_w)
+            out_w = -1
+            os.close(err_w)
+            err_w = -1
+
+        def _forward_sig(signum: int, _frame: object) -> None:
+            nonlocal local_signal, stopped_at
+            if signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                local_signal = signum
+                stopped_at = stopped_at or time.monotonic()
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.send_signal(signum)
+                except OSError:
+                    pass
+
+        for sig_name in ("SIGHUP", "SIGTERM", "SIGINT", "SIGWINCH"):
+            sig_val = getattr(signal, sig_name, None)
+            if sig_val is not None:
+                try:
+                    signal.signal(sig_val, _forward_sig)
+                except (OSError, ValueError):
+                    pass
+
+        open_fds: set[int] = {out_r, err_r}
+        child_exited_at: float | None = None
+        terminated_for_pty = False
+
+        while open_fds:
+            if stopped_at is not None and time.monotonic() - stopped_at >= 1.0:
+                break
+            if pty_write_failed.is_set() and not terminated_for_pty:
+                terminated_for_pty = True
+                if proc.poll() is None:
+                    try:
+                        proc.send_signal(signal.SIGHUP)
+                    except OSError:
+                        pass
+                break
+
+            if pending_bytes and _seconds_since_progress() >= NO_PROGRESS_ABORT_SEC:
+                incomplete_delivery = True
+                cancel_writer.set()
+                break
+
+            if child_exited_at is None and proc.poll() is not None:
+                child_exited_at = time.monotonic()
+                _touch_progress()
+
+            poll_fds = [
+                fd for fd in open_fds
+                if not (fd == out_r and out_queue.full() and not pty_write_failed.is_set())
+            ]
+            if not poll_fds:
+                if _seconds_since_progress() >= NO_PROGRESS_ABORT_SEC:
+                    incomplete_delivery = True
+                    cancel_writer.set()
+                    break
+                time.sleep(0.01)
+            else:
+                wait_s = 0.02 if child_exited_at is not None else 0.05
+                try:
+                    ready, _, _ = select.select(poll_fds, [], [], wait_s)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+
+                for rfd in ready:
+                    still_open, _ = _drain_fd_once(rfd, rfd == out_r)
+                    if not still_open:
+                        open_fds.discard(rfd)
+
+            if child_exited_at is not None and (time.monotonic() - child_exited_at) >= 0.05:
+                all_drained = True
+                for rfd in list(open_fds):
+                    still_open, pipe_empty = _drain_fd_once(rfd, rfd == out_r)
+                    if not still_open:
+                        open_fds.discard(rfd)
+                    elif rfd == out_r and not pipe_empty:
+                        all_drained = False
+                if all_drained:
+                    break
+                if _seconds_since_progress() >= NO_PROGRESS_ABORT_SEC:
+                    incomplete_delivery = True
+                    cancel_writer.set()
+                    break
+
+        # A child that closes both output pipes but never exits cannot
+        # deliver any more frames. Bound the wait and reap only our child.
+        if not (pty_write_failed.is_set() or cancel_writer.is_set()):
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        rc = proc.wait()
+    except OSError as exc:
+        cancel_writer.set()
+        writer_thread.join(timeout=1.0)
+        err_msg = f"itermkit-tmux-cc: failed to start ssh: {exc}\n"
+        _write_stderr_fd(err_msg.encode("utf-8", "replace"))
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _append_bounded_log(
+            log_override,
+            f"[{ts}] spawn_error={exc.errno}\n",
+        )
+        return 1
+    finally:
+        for fd_close in (out_w, err_w, out_r, err_r):
+            if fd_close >= 0:
+                try:
+                    os.close(fd_close)
+                except OSError:
+                    pass
+
+    err_str = bytes(err_buf).decode("utf-8", "replace").strip()
+
+    if (
+        entered_control
+        and local_signal != signal.SIGHUP
+        and not pty_write_failed.is_set()
+        and not cancel_writer.is_set()
+        and (rc != 0 or not saw_exit or not saw_st_after_exit)
+    ):
+        teardown = bytearray()
+        if not saw_exit:
+            if not at_line_start:
+                teardown.extend(b"\r\n")
+            teardown.extend(b"%exit\r\n\x1b\\\x1b[?2004l")
+        else:
+            if not saw_st_after_exit:
+                if not at_line_start:
+                    teardown.extend(b"\r\n")
+                teardown.extend(b"\x1b\\")
+            teardown.extend(b"\x1b[?2004l")
+        if teardown and not _enqueue_ordered(bytes(teardown)):
+            incomplete_delivery = True
+
+    while not pty_write_failed.is_set() and not cancel_writer.is_set():
+        try:
+            out_queue.put(None, timeout=0.1)
+            break
+        except queue.Full:
+            if _seconds_since_progress() >= NO_PROGRESS_ABORT_SEC:
+                incomplete_delivery = True
+                cancel_writer.set()
+                break
+
+    while writer_thread.is_alive():
+        writer_thread.join(timeout=0.1)
+        if writer_thread.is_alive() and _seconds_since_progress() >= NO_PROGRESS_ABORT_SEC:
+            incomplete_delivery = True
+            cancel_writer.set()
+            writer_thread.join(timeout=0.5)
+            break
+
+    if pty_write_failed.is_set():
+        incomplete_delivery = True
+
+    # By default, never persist aliases, usernames, IPs or raw SSH stderr.
+    # A private diagnostic caller may explicitly request raw detail.
+    reason = ("pty" if pty_write_err else "stall" if incomplete_delivery else _reason(err_str))
+    details = f"reason={reason}"
+    if log_override:
+        details += f" stderr={err_str!r}"
+    if local_signal in (signal.SIGHUP, signal.SIGTERM):
+        if err_str or pty_write_err:
+            ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _append_bounded_log(
+                log_override,
+                f"[{ts}] rc={rc} sig={local_signal} pty_err={pty_write_err!r} {details}\n",
+            )
+        return 0
+
+    if not entered_control:
+        if err_buf:
+            _write_stderr_fd(bytes(err_buf) + (b"" if err_buf.endswith(b"\n") else b"\n"))
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _append_bounded_log(
+            log_override,
+            f"[{ts}] pre_handshake_rc={rc} {details}\n",
+        )
+        return rc if rc != 0 else 1
+
+    if rc != 0 or err_str or incomplete_delivery or pty_write_err:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _append_bounded_log(
+            log_override,
+            f"[{ts}] rc={rc} saw_exit={saw_exit} incomplete={incomplete_delivery} pty_err={pty_write_err!r} {details}\n",
+        )
+
+    if incomplete_delivery:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

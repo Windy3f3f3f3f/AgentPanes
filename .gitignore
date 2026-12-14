@@ -1,0 +1,23 @@
+# Keep this tree source-only. Host-specific artifacts belong outside it.
+.DS_Store
+__pycache__/
+*.py[cod]
+*.zip
+*.log*
+*.plist
+*.png
+*.sock
+*.pem
+*.key
+*.env*
+*.local
+*.bak*
+.iterm2/
+DynamicProfiles/
+itermkit-*.json
+.cache/
+.config/
+.ssh/
+.venv/
+.pytest_cache/
+.ruff_cache/
